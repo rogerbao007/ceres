@@ -1074,19 +1074,20 @@ internal fun <T> rememberDataWithRetry(
 ): Pair<T, String?> {
     var value by remember(key) { mutableStateOf(initial) }
     var error by remember(key) { mutableStateOf<String?>(null) }
-
-    // 仍然每 3 秒打一遍接口 —— 报价根本不会变，纯粹白烧流量。`PollPolicy.effectivePeriod`
-    // 已经把时段表算好（非交易日/盘前 → 0 = 只取一次不挂定时器），这里只是接上它。
-    val period = if (refreshSeconds > 0) refreshSeconds else 0
-    // key 里只能用**枚举** `session`，不能放整个 SessionState：它是个 data class，内含
-    // `clock`（秒级快照）与 `progress`（float），每次重组都不相等 → LaunchedEffect 被反复重建 →
-    // 每帧都重新取一次数（2026-11-23 实测：静置 30 秒打了 382 次 indices/breadth/quotes，
-    // 非交易时段本该是 0）。真正的时段判断在循环里按需现取，见下。
-    val session = com.ceres.data.clock.MarketClock.sessionState(market).session
-    LaunchedEffect(key, period, session, market) {
+    val period = refreshSeconds.coerceAtLeast(0)
+    val latestBlock by androidx.compose.runtime.rememberUpdatedState(block)
+    LaunchedEffect(key, period, dataset, market) {
         var first = true
+        var misses = 0
         while (true) {
-            val r = withContext(Dispatchers.IO) { block() }
+            val st = com.ceres.data.clock.MarketClock.sessionState(market)
+            val eff = com.ceres.ui.component.PollPolicy.effectivePeriod(period, st, dataset)
+            if (!first && eff <= 0 && misses !in 1..2) {
+                delay(com.ceres.ui.component.PollPolicy.waitMs(0, st))
+                continue
+            }
+            val r = withContext(Dispatchers.IO) { latestBlock() }
+            misses = if (r is Result.Err) misses + 1 else 0
             when (r) {
                 is Result.Ok -> {
                     value = r.value
@@ -1101,22 +1102,11 @@ internal fun <T> rememberDataWithRetry(
                 com.ceres.data.perf.StartupSignal.markReady(if (r is Result.Ok) "load" else "load-err")
                 first = false
             }
-            // **必须传 `dataset` 而不是写死 QUOTES**（2026-12-05 修）。
-            // 这个参数在同一函数签名里明明收下了（`dataset: DayPolicy.Dataset = QUOTES`），
-            // 注释也写着"它决定轮询档位按哪条数据算（板块 15s、报价 3s）"，
-            // 但这里传的是常量 QUOTES —— 于是**全站每个用 `rememberDataWithRetry` 的页面
-            // 都按报价的 3 秒档轮询**：板块页、资讯页、K 线页、量化页一个不落。
-
-            // "收盘后还在刷"其实只是这个问题的一半）；②`DayPolicy.refreshSecondsFor` 的
-            // 降级地板（首选源挂了 → 3 秒兜底）对它们从不生效，真正降级时看不到任何收紧。
-            // 现在把收下的 `dataset` 传下去；调用点没传时默认值仍是 QUOTES，行为不变。
-            val eff = com.ceres.ui.component.PollPolicy.effectivePeriod(
-                period,
-                com.ceres.data.clock.MarketClock.sessionState(market),
-                dataset,
-            )
-            if (eff <= 0) break
-            val sleep = eff * 1000L
+            val sleep = com.ceres.ui.component.PollPolicy.nextWaitMs(eff, st, misses)
+            if (eff <= 0 || st.session != com.ceres.data.clock.MarketClock.Session.TRADING) {
+                delay(sleep)
+                continue
+            }
             // **数据脉冲**（T5）：数据层换腿成功 / 补取缺项 / 预取把缓存填好时会 bump 一次
             // `DataPulse.tick`；这里最多等满原定间隔，脉冲一到就提前醒来重取一次（缓存已热、
 

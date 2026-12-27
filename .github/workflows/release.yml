@@ -1,0 +1,235 @@
+name: Release APK
+
+# Protect main and v* tags: the workflow definition itself comes from the event ref.
+on:
+  push:
+    tags: ['v*']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag (vX.Y.Z); run from main'
+        required: true
+        type: string
+
+permissions: {}
+concurrency:
+  group: release-apk-${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && github.event.created && !github.event.deleted) ||
+      (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      commit: ${{ steps.validate.outputs.commit }}
+      code: ${{ steps.validate.outputs.code }}
+      preview: ${{ steps.mode.outputs.preview }}
+      asset: ${{ steps.mode.outputs.asset }}
+      needed: ${{ steps.mode.outputs.needed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - id: validate
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$ ]]
+          commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          if [[ $GITHUB_EVENT_NAME != workflow_dispatch ]]; then
+            [[ $(git rev-parse --verify "$GITHUB_SHA^{commit}") == "$commit" ]]
+          fi
+          git merge-base --is-ancestor "$commit" refs/remotes/origin/main
+          version=$(git show "$commit:version.properties")
+          name=$(awk -F= '/^versionName=/{print $2}' <<< "$version")
+          code=$(awk -F= '/^versionCode=/{print $2}' <<< "$version")
+          [[ $TAG == "v$name" && $code =~ ^[1-9][0-9]*$ ]]
+          printf 'tag=%s\ncommit=%s\ncode=%s\n' "$TAG" "$commit" "$code" >> "$GITHUB_OUTPUT"
+      - id: mode
+        env:
+          TAG: ${{ steps.validate.outputs.tag }}
+          HAS_STORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          preview=true
+          asset="Ceres-$TAG-preview.apk"
+          if [[ $HAS_STORE == true ]]; then
+            preview=false
+            asset="Ceres-$TAG.apk"
+          fi
+          needed=true
+          status=$(curl -sS -o "$RUNNER_TEMP/release.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$TAG")
+          case $status in
+            200) if jq -e --arg name "$asset" 'any(.assets[]; .name == $name)' "$RUNNER_TEMP/release.json" >/dev/null; then
+                   echo "Already released: $asset"
+                   needed=false
+                 fi ;;
+            404) ;;
+            *) echo "::error::Release lookup failed: HTTP $status"; exit 1 ;;
+          esac
+          printf 'preview=%s\nasset=%s\nneeded=%s\n' "$preview" "$asset" "$needed" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.needed == 'true'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@d9c87d481d55275bb5441eef3fe0e46805f9ef70 # v3.5.0
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+          validate-wrappers: false
+      - name: Isolate preview application ID in runner checkout only
+        if: needs.check.outputs.preview == 'true'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('app/build.gradle.kts')
+          source = path.read_text()
+          anchor = '    buildTypes {\n        release {\n'
+          if source.count(anchor) != 1:
+              raise SystemExit('Review release DSL before building previews')
+          path.write_text(source.replace(anchor, anchor + '            applicationIdSuffix = ".preview"\n'))
+          PY
+      - run: gradle --no-daemon :app:checkLockedGraphs :app:assembleRelease --console=plain
+      - id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: unsigned-${{ github.run_attempt }}
+          path: app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
+  sign:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+      - name: Verify application ID and version before signing
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+          CODE: ${{ needs.check.outputs.code }}
+          PREVIEW: ${{ needs.check.outputs.preview }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          package=com.ceres.android
+          if [[ $PREVIEW == true ]]; then package+=.preview; fi
+          "$tools/aapt2" dump badging app-release-unsigned.apk > "$RUNNER_TEMP/badging"
+          grep -Fq "package: name='$package' versionCode='$CODE' versionName='${TAG#v}'" "$RUNNER_TEMP/badging"
+          "$tools/zipalign" -P 16 -f 4 app-release-unsigned.apk aligned.apk
+      - name: Sign on isolated runner without repository checkout
+        env:
+          PREVIEW: ${{ needs.check.outputs.preview }}
+          ASSET: ${{ needs.check.outputs.asset }}
+          STORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ks=$(mktemp -d "$RUNNER_TEMP/ceres.XXXXXXXX")/signing.jks
+          trap 'rm -f -- "$ks"' EXIT
+          if [[ $PREVIEW == true ]]; then
+            [[ -z $STORE$STORE_PASS$KEY_ALIAS$KEY_PASS ]] || { echo '::error::Incomplete signing configuration'; exit 1; }
+            export KEY_ALIAS=preview
+            STORE_PASS=$(openssl rand -hex 24)
+            export KEY_PASS="$STORE_PASS"
+            keytool -genkeypair -keystore "$ks" -alias preview -keyalg RSA -keysize 3072 \
+              -validity 3650 -dname 'CN=Ceres Temporary Preview' -storepass:env STORE_PASS -keypass:env KEY_PASS
+          else
+            [[ -n $STORE && -n $STORE_PASS && -n $KEY_ALIAS && -n $KEY_PASS ]] || { echo '::error::Incomplete signing configuration'; exit 1; }
+            printf '%s' "$STORE" | base64 --decode > "$ks"
+          fi
+          unset STORE
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$signer" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS \
+            --key-pass env:KEY_PASS --out "$ASSET" aligned.apk >/dev/null 2>&1 || { echo '::error::Signing failed'; exit 1; }
+          unset STORE_PASS KEY_ALIAS KEY_PASS
+          "$signer" verify "$ASSET"
+          sha256sum "$ASSET" >> "$GITHUB_STEP_SUMMARY"
+      - id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: signed-${{ github.run_attempt }}
+          path: ${{ needs.check.outputs.asset }}
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
+  publish:
+    needs: [check, sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact }}
+          merge-multiple: true
+      - name: Attach once, never replace a published APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check.outputs.tag }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+          ASSET: ${{ needs.check.outputs.asset }}
+          PREVIEW: ${{ needs.check.outputs.preview }}
+        run: |
+          set -euo pipefail
+          [[ -s $ASSET && ! -L $ASSET ]]
+          [[ $(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha) == "$COMMIT" ]]
+          status=$(gh api "repos/$GH_REPO/compare/$COMMIT...main" --jq .status)
+          [[ $status == ahead || $status == identical ]]
+          label='正式签名 APK'
+          if [[ $PREVIEW == true ]]; then
+            label='测试 APK（.preview 临时签名，不能跨构建覆盖安装，卸载前请备份）'
+          fi
+          if assets=$(gh release view "$TAG" --json assets --jq '.assets[].name'); then
+            if grep -Fxq "$ASSET" <<< "$assets"; then echo "Already released: $ASSET"; exit 0; fi
+            gh release upload "$TAG" "$ASSET#$label"
+          else
+            [[ $GITHUB_EVENT_NAME != release ]] || exit 1
+            gh release create "$TAG" --verify-tag --prerelease --title "$TAG" --notes "$label" "$ASSET#$label"
+          fi

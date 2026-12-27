@@ -4182,7 +4182,7 @@ class HybridRepository(
     /**
      * 现在该不该巡检。
      *
-     * 只有三种情形值得保温：真实交易时段、集合竞价（价格会变）、收盘后半小时（收盘价修正）。
+     * 只在交易和集合竞价阶段巡检。收盘后由首载和手动刷新按需补取。
      * 午休也算"不该巡检"——11:30–13:00 所有报价冻结，巡检只是把同一份静态数据重复取一遍。
      */
     private fun patrolWindowOpen(): Boolean {
@@ -4192,8 +4192,6 @@ class HybridRepository(
             com.ceres.data.clock.MarketClock.Session.TRADING,
             com.ceres.data.clock.MarketClock.Session.CALL_AUCTION,
             com.ceres.data.clock.MarketClock.Session.AUCTION_GAP -> true
-            // 收盘后 30 分钟内仍巡检（收盘价偶尔被修正），之后彻底安静
-            com.ceres.data.clock.MarketClock.Session.CLOSED -> clock.minutes in (15 * 60)..(15 * 60 + 30)
             else -> false
         }
     }

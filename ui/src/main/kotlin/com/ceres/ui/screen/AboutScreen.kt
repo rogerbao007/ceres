@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -150,7 +151,7 @@ fun AboutScreen(state: AppState, avatar: ImageBitmap? = null) {
                                 Spacer(Modifier.width(12.dp))
                                 Column {
                                     Text(
-                                        "Ceres Contributors",
+                                        "冰封骑士",
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -164,10 +165,19 @@ fun AboutScreen(state: AppState, avatar: ImageBitmap? = null) {
                             }
                             Spacer(Modifier.height(14.dp))
                         }
-                        InfoLine("项目", "谷神星 Ceres", pal.accent)
+                        val uri = androidx.compose.ui.platform.LocalUriHandler.current
+                        val failed = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+                        val projectUrl = "https://github.com/rogerbao007/ceres"
+                        InfoLine("项目", "谷神星 Ceres · GitHub ↗", pal.accent,
+                            Modifier.fillMaxWidth().clickable(onClickLabel = "打开 GitHub 仓库") {
+                                failed.value = runCatching { uri.openUri(projectUrl) }.isFailure
+                            }.padding(vertical = 6.dp))
+                        if (failed.value) androidx.compose.foundation.text.selection.SelectionContainer {
+                            Text(projectUrl, style = MaterialTheme.typography.bodySmall)
+                        }
                         Spacer(Modifier.height(10.dp))
                         if (avatar == null) {
-                            InfoLine("作者", "Ceres Contributors", MaterialTheme.colorScheme.onSurface)
+                            InfoLine("作者", "冰封骑士", MaterialTheme.colorScheme.onSurface)
                             Spacer(Modifier.height(10.dp))
                         }
                         InfoLine("开源", "本项目以 AGPL-3.0 协议开源", MaterialTheme.colorScheme.onSurface)
@@ -230,8 +240,8 @@ fun AboutScreen(state: AppState, avatar: ImageBitmap? = null) {
 }
 
 @Composable
-private fun InfoLine(label: String, value: String, valueColor: androidx.compose.ui.graphics.Color) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+private fun InfoLine(label: String, value: String, valueColor: androidx.compose.ui.graphics.Color, modifier: Modifier = Modifier) {
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Text(
             label,
             style = MaterialTheme.typography.labelMedium,

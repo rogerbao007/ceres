@@ -534,18 +534,18 @@ private fun rememberAlertQuotes(state: AppState, secids: List<String>, tick: Int
 
     // 预警是跨市场的，判定「现在能不能判价」统一用 A 股时钟（同花顺/通达信也是这么做的：
     // 提醒挂在自选上，不跟着列表里哪只票走），所以这里显式传 CN，不是漏参。
-    // **只取枚举进 key**（Lead m-11）：`SessionState` 是 data class，内含秒级 `clock` 与
-    // `progress`，每次重组都不相等 → 放进 key 会让 LaunchedEffect 每帧重建（每帧打一次网）。
-    // 对照 `MarketScreen.kt:1052-1053` 的同类写法：枚举进 key，真正的时段在循环里现取。
-    val session = com.ceres.data.clock.MarketClock.sessionState(
-        com.ceres.data.clock.MarketClock.ClockMarket.CN,
-    ).session
     var quotes by remember(key) { mutableStateOf(emptyList<Quote>()) }
     var error by remember(key) { mutableStateOf<String?>(null) }
-    // session 必须进 key：08:50 打开页面时协程捕获的是「盘前」那一档，跨到 09:15 就不会
-    // 重启（开盘后仍按 20s 轮询、拿不到 5s 档）；反过来盘中打开的页面收盘后也永远不停表。
-    LaunchedEffect(key, period, state.repo, tick, session) {
+    LaunchedEffect(key, period, state.repo, tick) {
+        var first = true
         while (true) {
+            val st = com.ceres.data.clock.MarketClock.sessionState()
+            val eff = com.ceres.ui.component.PollPolicy.effectivePeriod(period, st, com.ceres.data.perf.DayPolicy.Dataset.QUOTES)
+            if (!first && eff <= 0) {
+                delay(com.ceres.ui.component.PollPolicy.waitMs(eff, st))
+                continue
+            }
+            first = false
             if (secids.isEmpty()) {
                 quotes = emptyList()
                 error = null
@@ -558,17 +558,7 @@ private fun rememberAlertQuotes(state: AppState, secids: List<String>, tick: Int
                     is com.ceres.data.Result.Err -> error = r.message
                 }
             }
-            // 时段**每轮现取**：sleep 可能跨过 11:30 / 15:00 / 次日 09:15 边界，
-            // 用组合期捕获的那一份会一直按旧档跑（非交易时段停表也就永远不生效）。
-            val eff = com.ceres.ui.component.PollPolicy.effectivePeriod(
-                period,
-                com.ceres.data.clock.MarketClock.sessionState(
-                    com.ceres.data.clock.MarketClock.ClockMarket.CN,
-                ),
-                com.ceres.data.perf.DayPolicy.Dataset.QUOTES,
-            )
-            if (eff <= 0) break
-            delay(eff * 1000L)
+            delay(com.ceres.ui.component.PollPolicy.waitMs(eff, st))
         }
     }
     return quotes to error

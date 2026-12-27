@@ -62,8 +62,9 @@ fun rememberPageFetch(
     secids: List<String> = emptyList(),
     reason: String,
     refreshSeconds: Int,
+    refreshTick: Int = 0,
 ): PageFetch {
-    val key = "page:${caller.name}:${market.name}:${secids.joinToString(",")}:$reason"
+    val key = "page:${caller.name}:${market.name}:${secids.joinToString(",")}:$reason:$refreshTick"
     return rememberData(
         key = key,
         initial = PageFetch(),

@@ -297,10 +297,7 @@ fun StockScreen(
     previewTradesOpen: Boolean = false,
 ) {
     val pal = Pal.current
-    // 下拉刷新（B-117）：个股页的强制出口是 `repo.manualRefresh([secid])`（跳过缓存直问源，
-    // 见 `HybridRepository.kt:2471`）。K 线的「强制」是图表块自己作用域里的 `barsRetry/barForced`
-    // 分段开关，这里不越权去碰它：主图本来每 `detailRefreshSeconds` 就重取，而下拉刷新刷的是
-    // 「报价/详情/盘口」这一整包 —— 把边界写清楚，比跨作用域硬改一个 tick 更可靠。
+    var refreshTick by remember(secid) { mutableIntStateOf(0) }
     val plan = com.ceres.ui.component.LocalLayoutPlan.current
     val pullScope = rememberCoroutineScope()
     var pulling by remember { mutableStateOf(false) }
@@ -308,6 +305,7 @@ fun StockScreen(
         pulling = true
         pullScope.launch {
             runCatching { state.repo.manualRefresh(listOf(secid)) }
+            refreshTick++
             pulling = false
         }
     }
@@ -325,16 +323,17 @@ fun StockScreen(
     val pageFetch = rememberPageFetch(
         repo = state.repo,
         caller = com.ceres.data.Caller.STOCK,
-        market = com.ceres.data.MarketMode.fromKey(state.market),
+        market = com.ceres.data.MarketMode.of(secid),
         secids = listOf(secid),
         reason = "个股页首屏",
         refreshSeconds = DisplayPrefs.detailRefreshSeconds,
+        refreshTick = refreshTick,
     )
 
     // 探针里 600519 就命中过）页面只剩标题与几块零散数据，而且**一句解释都没有**——
     // `GapReport` 只写日志不上屏。这里改用三态版取数，把 Err 原文带到界面。
     val detailState = rememberDataState<com.ceres.data.StockDetail?>(
-        "detail:$secid", detailSeed, DisplayPrefs.detailRefreshSeconds, market = clockMarket,
+        "detail:$secid:$refreshTick", detailSeed, DisplayPrefs.detailRefreshSeconds, market = clockMarket,
     ) {
         when (val r = state.repo.detail(secid)) {
             is Result.Ok -> Result.Ok(r.value as com.ceres.data.StockDetail?)
@@ -1844,7 +1843,7 @@ private fun IntradayBlock(
     val sessionNow = MarketClock.sessionState(clockMarket).session
     val inTodaySession = sessionOpen || sessionNow == MarketClock.Session.LUNCH_BREAK
     // 市场本地日期（**不是** `MarketClock.todayKey()`：那个恒用上海时区，港美会差一天）
-    val localToday = remember(clockMarket) { MarketClock.now(clockMarket).date }
+    val localToday = MarketClock.now(clockMarket).date
     // 场次日期：优先 `TrendPoint.day`（契约字段）；**退一支**：有些腿把日期拼在 `time` 里
     // （「12-18 09:31」，11 字符），日期其实在图上，只是没进 day 字段（r7s-01 的另一半）。
     // 年用本市场本地的今天补：跨年边界（12-31 → 01-01）会差一年，但那时 `day` 字段已经有值了，
