@@ -178,23 +178,8 @@ fun NumCell(
     }
 }
 
-/**
- * A-022（系统字体 200% 全页重叠）：**多列栅格该降成几列**。
- *
- * 判据与 `numTier` 同一套"有效宽度"：字体放大 2 倍时，一个 4 列的栅格里每格只剩 1/2 的字宽，
- * 于是标题与数值互相压字。降级规则：
- *  · 有效宽度 ≥ 78dp → 保持 `max` 列（A 股 4 列 / 带币种 3 列）
- *  · ≥ 60dp          → 2 列
- *  · < 60dp          → 1 列（标题在上、值在下，绝不两列硬挤）
- *
- * 为什么用 60/78 而不是按字号逐点算：这两个值来自实测——360dp×2 倍字体时四格栅格单格有效
- * ≈ 45dp（必须 1 列），400dp×1.25 时 ≈ 66dp（2 列刚好放下「-12.34%」），550dp×1 时 ≈ 96dp（4 列不切）。
- */
+/** 输入是整行内宽。逐档扣除列间距后再比较单格有效宽度；港美额外预留币种。 */
 internal fun statColumns(widthDp: Float, fontScale: Float, max: Int = 4): Int {
-    val effective = widthDp / kotlin.math.max(1f, fontScale)
-    return when {
-        effective >= 78f -> max
-        effective >= 60f -> 2.coerceAtMost(max)
-        else -> 1
-    }
+    val minCell = (if (max == 3) 100f else 78f) * fontScale.coerceAtLeast(1f)
+    return (max downTo 2).firstOrNull { n -> widthDp >= n * minCell + (n - 1) * 12f } ?: 1
 }

@@ -226,14 +226,43 @@ internal object HithinkFund {
             is Result.Ok -> r.value
             is Result.Err -> return r
         }
-        val rows = client.rowsOf(data, "item").mapNotNull { r ->
-            val code = str(r, "thscode", "ticker") ?: return@mapNotNull null
+        return parseAnomalies(data, clamped, dropped, notCn)
+    }
+
+    /** 只有明确的空数组才是无匹配。批量允许少回股票，但不能混入别的股票或静默吞掉坏行。 */
+    internal fun parseAnomalies(
+        data: JsonValue,
+        clamped: List<String>,
+        dropped: Int = 0,
+        notCn: Int = 0,
+    ): Result<AnomalyList> {
+        // 保留原先对裸数组的兼容；rowsOf 会把缺键、错类型也折成空表，这里必须分辨。
+        val items = (data as? JsonValue.Arr) ?: (data.child("item") as? JsonValue.Arr)
+            ?: return Result.Err("同花顺异动记录列表缺失或格式异常")
+        val rows = items.items.map { r ->
+            val code = str(r, "thscode", "ticker")?.uppercase()
+                ?: return Result.Err("同花顺异动记录缺少股票代码")
+            // 需带交易所后缀：仅六位 ticker 不能证明市场，尤其 000001.SH 与 000001.SZ。
+            val ticker = str(r, "ticker")?.uppercase()
+            if (code !in clamped || (ticker != null && ticker != code && ticker != code.substringBefore('.'))) {
+                return Result.Err("同花顺异动记录的股票代码与查询不符")
+            }
+            val secid = HithinkClient.secidOf(code)
+                ?: return Result.Err("同花顺异动记录的股票代码格式异常")
+            val tag = str(r, "tag_name", "tag").orEmpty()
+            val content = str(r, "analysis_content", "content").orEmpty()
+            val keywords = r.child("keyword_list")?.asArray()?.mapNotNull {
+                (it as? JsonValue.Str)?.value?.trim()?.takeIf { word -> word.isNotEmpty() }
+            }.orEmpty()
+            if (tag.isEmpty() && content.isEmpty() && keywords.isEmpty()) {
+                return Result.Err("同花顺异动记录缺少标签、解读和关键词")
+            }
             AnomalyItem(
-                secid = HithinkClient.secidOf(code) ?: code,
+                secid = secid,
                 name = str(r, "stock_name", "name").orEmpty(),
-                tag = str(r, "tag_name", "tag").orEmpty(),
-                content = str(r, "analysis_content", "content").orEmpty(),
-                keywords = r.child("keyword_list")?.asArray()?.mapNotNull { it.asStringOrNull() }.orEmpty(),
+                tag = tag,
+                content = content,
+                keywords = keywords,
             )
         }
         return Result.Ok(
@@ -245,11 +274,7 @@ internal object HithinkFund {
                 note = listOfNotNull(
                     if (dropped > 0) "异动原因单次最多 $ANOMALY_MAX 只，本次少问 $dropped 只" else null,
                     if (notCn > 0) "另有 $notCn 只不是沪深北标的，该接口不认" else null,
-                    // **问到了但一条都没回，必须说出来**（2026-12-08 空值普查抓出）：
-                    // 原来 `rows` 空时 note 也是空串，于是 UI 拿到 `known=true, rows=0, note=""`
-                    // —— "这只票今天没有异动"与"这个接口什么都没给"在界面上完全分不开。
-                    // 这条不是"源没数据"就是"源改了字段名"，两种都该被看见。
-                    if (rows.isEmpty()) "该接口对本次 ${clamped.size} 只都没返回异动记录（可能今日无异动，也可能源未覆盖）" else null,
+                    if (rows.isEmpty()) "同花顺仅查当日，本次查询的 ${clamped.size} 只股票均未返回异动解读" else null,
                 ).joinToString("；"),
             ),
         )

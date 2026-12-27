@@ -17,6 +17,11 @@ import java.util.concurrent.atomic.AtomicLong
 internal fun isCancelT(t: Throwable): Boolean = t is kotlinx.coroutines.CancellationException
 
 
+object PeerRetry : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    object Key : kotlin.coroutines.CoroutineContext.Key<PeerRetry>
+}
+
+
 class RepoCache(
     private val dir: File?,
     private val scope: CoroutineScope,
@@ -451,7 +456,9 @@ class RepoCache(
         } else {
             hit0
         }
-        if (hit != null && sizeOfValue(hit.value) >= minSize) {
+        val retryPeers = (kind == CacheKind.BOARDS_OF || key.startsWith("constituentsFull:")) &&
+            kotlin.coroutines.coroutineContext[PeerRetry.Key] != null
+        if (!retryPeers && hit != null && sizeOfValue(hit.value) >= minSize) {
             if (now - hit.at < ttlOf(kind)) {
                 hits.incrementAndGet()
                 return ret(key, hit.value as Result<T>, hit.meta(fromCache = true))
@@ -463,7 +470,7 @@ class RepoCache(
         // 走到这里但 `hit != null` ⇒ 内存里那条**条数不够**（见 [get] 的 minSize）：不是命中，
         // 但也不能把它删掉——磁盘/网络都失败时还要拿它顶一下（冷路径的失败兜底读 `mem[key]`）。
 
-        if (codec != null) {
+        if (codec != null && (!retryPeers || hit == null)) {
             // 磁盘读也切到 os-local：审计实测一次分时文件冷读要 29–39ms（NAS 元数据 + 页缓存未热），
             // 它发生在哪个线程上，那个线程就白等 30ms（原先落在 DefaultDispatcher，正好是渲染算力池）。
             val disk = kotlinx.coroutines.withContext(com.ceres.data.perf.Pools.local) { readDisk(key, kind, codec) }
@@ -483,8 +490,10 @@ class RepoCache(
                 val e = Entry(kind, disk.at, Result.Ok(aged) as Any, estBytes(kind, aged as Any),
                     leg = disk.leg, tier = disk.tier, fetchedAt = disk.fetchedAt)
                 synchronized(lock) { putLocked(key, e) }
-                scheduleRefresh(key, kind, codec, tag, disk.at, fetch)
-                return ret(key, Result.Ok(aged), e.meta(fromCache = true))
+                if (!retryPeers) {
+                    scheduleRefresh(key, kind, codec, tag, disk.at, fetch)
+                    return ret(key, Result.Ok(aged), e.meta(fromCache = true))
+                }
             }
         }
 
@@ -1620,7 +1629,7 @@ object CacheCodecs {
      * 头里的 `cf1` 是口径魔法：升级前的同名键（如果有）第一格是 secid，对不上 → miss 重取。
      */
     val constituents: CacheCodec<Constituents> = CacheCodec(
-        diskSafe = { c -> c.rows.all { quoteDiskSafe(it) } },
+        diskSafe = { c -> c.exactMembership && c.rows.all { quoteDiskSafe(it) } },
         stampAged = { c, at ->
             c.copy(rows = c.rows.map { if (it.stale) it else it.copy(stale = true, quoteAt = at) })
         },
@@ -1640,7 +1649,7 @@ object CacheCodecs {
                 rows = quotes,
                 total = head[1].toIntOrNull() ?: -1,
                 note = unesc(head[2]),
-            )
+            ).takeIf { it.exactMembership }
         },
     )
 
@@ -1724,7 +1733,7 @@ object CacheCodecs {
                         esc(it.leaderName), num(it.leaderPct), num(it.netInflow),
                         it.stale.toString(), it.at.toString(), num(it.amount),
                         // B-04：第 12 列起记代码体系；老缓存（<=11 列）按 BK 读回，向后兼容。
-                        it.codeKind.name
+                        it.codeKind.name, it.boardKind?.name.orEmpty()
                     )
                 }
             )
@@ -1741,6 +1750,7 @@ object CacheCodecs {
                     at = if (c.size > 9) c[9].toLongOrNull() ?: 0L else 0L,
                     amount = if (c.size > 10) c[10].num() else 0.0,
                     codeKind = if (c.size > 11) runCatching { BoardCodeKind.valueOf(c[11]) }.getOrDefault(BoardCodeKind.BK) else BoardCodeKind.BK,
+                    boardKind = c.getOrNull(12)?.let { value -> BoardKind.values().firstOrNull { it.name == value } },
                 )
             }
         }

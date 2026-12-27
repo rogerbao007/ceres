@@ -1757,13 +1757,20 @@ class EastmoneyRepository(
     override suspend fun boardsOf(secid: String): Result<List<Board>> {
         val id = secid.trim()
         if (id.isEmpty()) return Result.Err("boardsOf(): empty secid")
-        return cache.get("boardsOf:$id", CacheKind.BOARDS_OF, CacheCodecs.boards) {
+        // 旧版 slist 缓存未请求 f19，无法区分行业、地区和概念。升级后只重取反查。
+        return cache.get("boardsOf:$id:v2", CacheKind.BOARDS_OF, CacheCodecs.boards) {
             withContext(ioDispatcher) {
                 val r = emGet(Em.QUOTE_HOSTS, Em.slistBoardsPath(id, 1, Em.PAGE_MAX))
                     ?: return@withContext Result.Err("板块反查没响应（$id）")
-                val root = Json.tryParse(r.second)
+                val root = Json.tryParse(r.second) ?: return@withContext Result.Err("板块反查响应不可读")
+                val rc = root.get("rc")?.asIntOr(-1)
+                if (rc == 102 && root.get("data")?.isNullOrMissing() == true) {
+                    return@withContext Result.Ok(emptyList<Board>())
+                }
+                val total = root.path("data", "total")?.asIntOr(-1) ?: -1
+                if (rc != 0 || total < 0) return@withContext Result.Err("板块反查响应不完整")
                 val boards = Em.slistBoards(root)
-                // 空列表 = 这个 secid 确实没有板块归属（指数最常见）。别把它说成失败。
+                if (boards.size != minOf(total, Em.PAGE_MAX)) return@withContext Result.Err("板块反查行数异常")
                 Result.Ok(boards)
             }
         }

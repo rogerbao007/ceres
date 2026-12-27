@@ -23,10 +23,9 @@ data class FilterDraft(
 ) {
     /** 转成仓库层条件。等于滑杆端点的区间视为「不限」，limit 由页面统一给。 */
     fun toFilter(limit: Int = 60): ScreenFilter {
-        val noPct = maxPct >= PCT_MAX - 0.001f && minPct <= PCT_MIN + 0.001f
         return ScreenFilter(
-            minPct = if (noPct) null else minPct.toDouble(),
-            maxPct = if (noPct) null else maxPct.toDouble(),
+            minPct = if (minPct <= PCT_MIN + 0.001f) null else minPct.toDouble(),
+            maxPct = if (maxPct >= PCT_MAX - 0.001f) null else maxPct.toDouble(),
             minTurnover = if (minTurnover <= TURNOVER_MIN + 0.001f) null else minTurnover.toDouble(),
             maxTurnover = if (maxTurnover >= TURNOVER_MAX - 0.001f) null else maxTurnover.toDouble(),
             // PE 下限保留 0：让「PE0~15」这类条件往返后文案不变（pe>0 本身已隐含）。

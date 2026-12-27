@@ -1,7 +1,8 @@
 package com.ceres.ui.screen
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.clickable
+import kotlin.math.roundToInt
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -535,8 +536,9 @@ fun QuantOnePage(
         // ③ 阈值 + 筛选
         item("filter") {
             Spacer(Modifier.height(10.dp))
-            OsCard(Modifier.fillMaxWidth(), onClick = { expanded = !expanded }) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+            OsCard(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
                     Text("筛选条件", fontSize = 15.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium)
                     Spacer(Modifier.weight(1f))
                     Text(
@@ -574,7 +576,7 @@ fun QuantOnePage(
                         stateDesc = "评分阈值 ${one.threshold} 分",
                         onValueChange = {
                             // 5 分一档；触发的是**本地重排**，不动数据（不重扫）。
-                            val v = ((it / 5f).toInt() * 5).coerceIn(0, 100)
+                            val v = ((it / 5f).roundToInt() * 5).coerceIn(0, 100)
                             one = reduce(one, OneEvent.SetThreshold(v))
                             // 拖动**立即 stage 到内存**（不写盘）：换档重建 `one` 时会读它，
                             // 所以"拖到一半切档"不丢值；落盘仍只在上面的防抖/离页两个出口做 ——
@@ -1015,13 +1017,21 @@ private fun formatPricePct(r: OneRow): String =
 internal fun previewForceFail(): Boolean = System.getenv("PREVIEW_QUANT_FAIL") == "1"
 
 
+/** 圆点交给 M3 的 thumb 插槽定位，绘制与触控同源。 */
+@Composable
+private fun QuantThumb() {
+    val color = MaterialTheme.colorScheme.primary
+    Canvas(Modifier.size(24.dp)) { drawCircle(color, radius = 9.dp.toPx()) }
+}
+
+internal fun quantFraction(value: Float, lo: Float, hi: Float): Float =
+    if (hi > lo) ((value - lo) / (hi - lo)).coerceIn(0f, 1f) else 0f
 
 @Composable
 private fun OsTrackCanvas(startFrac: Float, endFrac: Float) {
     val trackColor = MaterialTheme.colorScheme.surfaceVariant
     val activeColor = MaterialTheme.colorScheme.primary
-    val thumbColor = MaterialTheme.colorScheme.primary
-    // ui-size-ok: 自定义双端滑轨画布的触控高度 24dp（与其它小控件的 24dp 同档，改它要重算弧顶坐标）
+    val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
     Canvas(Modifier.fillMaxWidth().height(24.dp)) {
         val y = size.height / 2f
         val h = 4.dp.toPx()
@@ -1031,13 +1041,10 @@ private fun OsTrackCanvas(startFrac: Float, endFrac: Float) {
         val b = endFrac.coerceIn(a, 1f)
         drawRoundRect(
             activeColor,
-            topLeft = Offset(a * size.width, y - h / 2f),
+            topLeft = Offset((if (rtl) 1f - b else a) * size.width, y - h / 2f),
             size = Size((b - a) * size.width, h),
             cornerRadius = r,
         )
-        val rad = 9.dp.toPx()
-        drawCircle(thumbColor, radius = rad, center = Offset(a * size.width, y))
-        drawCircle(thumbColor, radius = rad, center = Offset(b * size.width, y))
     }
 }
 
@@ -1060,12 +1067,9 @@ private fun OsSlider(
         valueRange = valueRange,
         steps = steps,
         track = { st ->
-            val span = (valueRange.endInclusive - valueRange.start).takeIf { it > 0f } ?: 1f
-            val frac = ((st.value - valueRange.start) / span)
-            OsTrackCanvas(startFrac = 0f, endFrac = frac)
+            OsTrackCanvas(0f, quantFraction(st.value, valueRange.start, valueRange.endInclusive))
         },
-        // 拇指由轨道 Canvas 画（这里留空，避免 M3 再画一个竖条）
-        thumb = { Box(Modifier.size(24.dp)) },
+        thumb = { QuantThumb() },
         modifier = if (stateDesc != null) {
             Modifier.fillMaxWidth().semantics { stateDescription = stateDesc }
         } else Modifier.fillMaxWidth(),
@@ -1084,13 +1088,21 @@ private fun ConditionRow(
     hi: Float,
     onChange: (Pair<Float, Float>) -> Unit,
 ) {
-    val unlimited = min <= lo + 0.001f && max >= hi - 0.001f
+    val lowOpen = min <= lo + 0.001f
+    val highOpen = max >= hi - 0.001f
+    val unlimited = lowOpen && highOpen
+    val rangeLabel = when {
+        unlimited -> "不限"
+        lowOpen -> "≤${fmtNum(max)}$unit"
+        highOpen -> "≥${fmtNum(min)}$unit"
+        else -> "${fmtNum(min)} ~ ${fmtNum(max)}$unit"
+    }
     Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(label, style = MaterialTheme.typography.labelMedium)
             Spacer(Modifier.weight(1f))
             Text(
-                if (unlimited) "不限" else "${fmtNum(min)}~${fmtNum(max)}$unit",
+                rangeLabel,
                 style = MaterialTheme.typography.labelSmall,
                 color = if (unlimited) MaterialTheme.colorScheme.onSurfaceVariant else Pal.current.accent,
             )
@@ -1100,15 +1112,13 @@ private fun ConditionRow(
             onValueChange = { r -> onChange(r.start to r.endInclusive) },
             valueRange = lo..hi,
             track = { st ->
-                // RangeSliderState 的 activeRangeStart/End 已经是 0..1 的比例，不用再换算
-                OsTrackCanvas(startFrac = st.activeRangeStart, endFrac = st.activeRangeEnd)
+                // activeRangeStart/End 是业务值，不是比例。
+                OsTrackCanvas(quantFraction(st.activeRangeStart, lo, hi), quantFraction(st.activeRangeEnd, lo, hi))
             },
-            startThumb = { Box(Modifier.size(24.dp)) },
-            endThumb = { Box(Modifier.size(24.dp)) },
+            startThumb = { QuantThumb() },
+            endThumb = { QuantThumb() },
             modifier = Modifier.fillMaxWidth().semantics {
-                stateDescription = "$label " +
-                    (if (min <= lo + 0.001f) "不限" else fmtNum(min)) + " – " +
-                    (if (max >= hi - 0.001f) "不限" else fmtNum(max))
+                stateDescription = "$label $rangeLabel"
             },
         )
     }

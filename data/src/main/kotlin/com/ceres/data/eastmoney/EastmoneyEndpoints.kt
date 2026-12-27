@@ -188,7 +188,7 @@ internal object Em {
      * 而 `constituentsFull("BK0438")` 逐条数出来的上涨家数正好也是 119 —— 两个独立算法对得上。
      * 这一列是**白拿**的（同一次请求，不多打网），短线档的「板块联动只数」就靠它。
      */
-    const val SLIST_FIELDS = "f12,f13,f14,f3,f62,f104,f105,f128,f136"
+    const val SLIST_FIELDS = "f12,f13,f14,f19,f3,f62,f104,f105,f128,f136"
 
     /**
      * `slist` 行 → [Board]。
@@ -206,6 +206,13 @@ internal object Em {
         Board(
             code = code,
             name = name,
+            // f13=90 是板块市场，非类别。实测 000333、600519：f19 对应 m:90+t:1/2/3。
+            boardKind = if (row.get("f13")?.asIntOr(-1) == 90) when (row.get("f19")?.asIntOr(-1)) {
+                1 -> BoardKind.REGION
+                2 -> BoardKind.INDUSTRY
+                3 -> BoardKind.CONCEPT
+                else -> null
+            } else null,
             pct = row.num("f3"),
             upCount = row.get("f104")?.asIntOr(0) ?: 0,
             downCount = row.get("f105")?.asIntOr(0) ?: 0,

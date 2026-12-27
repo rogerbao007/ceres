@@ -50,8 +50,8 @@ import androidx.compose.ui.unit.sp
 import com.ceres.data.Bar
 import com.ceres.data.FinancialReport
 import com.ceres.data.FinancialRow
-import com.ceres.data.BoardKind
-import com.ceres.data.ConstituentSort
+import com.ceres.data.clock.MarketClock
+import com.ceres.data.hithink.AnomalyList
 import com.ceres.data.MarketRepository
 import com.ceres.data.Quote
 import com.ceres.data.Result
@@ -70,7 +70,6 @@ import com.ceres.ui.component.StatCell
 import com.ceres.ui.component.Tag
 import com.ceres.ui.component.currencyCode
 import com.ceres.ui.component.isShareUnit
-import com.ceres.ui.component.marketTag
 import com.ceres.ui.component.formatAmount
 import com.ceres.ui.component.formatPrice
 import com.ceres.ui.component.rememberDataWithError
@@ -99,6 +98,8 @@ fun MetricsScreen(state: AppState, secid: String, name: String) {
     var retry by remember(secid) { mutableIntStateOf(0) }
     // 下拉刷新的"正在刷"：只有重跑成功/失败落地才落回 false（不是定时器）
     var refreshing by remember(secid) { androidx.compose.runtime.mutableStateOf(false) }
+    // 同一 key 还会被后台 DataPulse 唤醒，手动重试标志只能消费一次。
+    val forcePeers = remember(secid, retry) { java.util.concurrent.atomic.AtomicBoolean(retry > 0) }
     val (data, error) = rememberDataWithError<MetricsData>(
         key = "metrics-$secid-$retry",
         initial = MetricsData(),
@@ -110,96 +111,7 @@ fun MetricsScreen(state: AppState, secid: String, name: String) {
         val barsRes = repo.bars(secid, 101, 120)
         val bars = barsRes.getOrNull().orEmpty()
         val barsErr = (barsRes as? Result.Err)?.message?.takeIf { it.isNotBlank() }
-        // 同业：在行业板块里找包含本股的板块。
-        //
-        // ⚠️ 2026-11-28 查清：这条老路径**命中率只有 5%**（20 只票实测 1/20），不是"偶尔找不到"，
-        //    是两个各自都能归零的假设叠在一起：
-        //    · 当时 `boards(INDUSTRY, 40)` 走 `fid=f3` 降序 = 今天涨幅前 40 的行业，每天都变
-        //      （2026-12-23 2.7.11 起已改为按成交额 `fid=f6` 降序，本节只是历史成因说明）。
-        //      实测当时前 10 全是半导体产业链，茅台所在的 `BK0438 食品饮料` 不在里面；
-        //    · 即使撞对板块，`constituents(bc, 40)` 取的也是**按涨幅排序的前 40 只**。
-        //      `BK0438` 有 132 只成分，600519 不在前 40（前 5 是莲花控股/元祖股份/朱老六…）。
-        //
-        // 正解是 `qt/slist?spt=3` 直接反查（实测命中 20/20、单只 ~0.3s）：`MarketRepository.boardsOf(secid)`，
-
-        // 它一落地，把下面这几行换成 `repo.boardsOf(secid)` → 取第一个 `BoardKind.INDUSTRY` → `constituents` 即可，
-        // 其余（PeerCard 的两态文案、有效样本分母）不用再动。
-        //
-        // 在它落地之前，这里**不再假装"在找"**：扫前 12 个板块拿到的那批命中率 5% 的结果，
-        // 中位数偏差实测 +24.0%（`BK0438` 涨幅序前 100 = 28.49 vs 全量 22.97），
-        // 拿有偏样本去做"贵不贵"的判断比不给更坏。所以这一版先只保留"确实找到了"的那条路。
-        var peers: List<Quote> = emptyList()
-        var boardName: String? = null
-        var peersNote: PeersNote? = null
-        // 港美期货**没有行业板块这条腿**（`DashboardRepository.boards()` 对这三个市场恒 Err，
-        // 见 `GlobalRepository`）：所以这里不是"扫描法没命中"，是"这个市场没有板块，
-        // 也就没有个股→板块的归属，同业中位数在结构上算不出来"。
-        // 之前一律落进 ScanMissed，文案说"等反查接口接上后这一态会消失"——对港美期货是假承诺
-        // （反查接口是 A 股的 `qt/slist?spt=3`，港美走的是另一套分类，且当前根本没接）。
-        // 2026-11-28 港美期货专项 T1。
-        val noBoardsMarket = marketTag(secid).let { it == "港" || it == "美" || it == "期" }
-        // ① 反查通道（2026-11-29 接线）：`boardsOf(secid)` 走 `qt/slist?spt=3`，
-        //    实测命中 20/20、单只约 0.3s，**不受"今天涨幅前 40 的行业"限制**。
-        //    取第一个 `INDUSTRY` 归属 → 拿该板块成分股（分页到 200）→ 同业集合。
-        //    这一条接上后，下面那条扫描法只是"反查没命中"时的退路，不再是主路径。
-        var hit: com.ceres.data.Board? = null
-        var members: List<Quote> = emptyList()
-        var peerNote: String? = null
-        // 三态必须真的被构造出来（m-8）：以前反查一律 `.getOrNull().orEmpty()`，
-        // 于是「反查失败」「该股没有行业」「拿到板块但成分股取不到」全部塌进 ScanMissed，
-        // 文案还承诺"等反查接口接上后这一态会消失"——而反查已于 2026-11-29 接线。
-        var lookupErr: String? = null
-        var lookupEmpty = false
-        var membersErr: String? = null
-        if (!noBoardsMarket) {
-            val ownRes = repo.boardsOf(secid)
-            if (ownRes is Result.Err) lookupErr = ownRes.message.ifBlank { "反查接口未返回" }
-            val own = (ownRes as? Result.Ok)?.value.orEmpty()
-            if (ownRes is Result.Ok && own.isEmpty()) lookupEmpty = true
-            // `slist` 只回 code/name/pct 三样（`EastmoneyEndpoints.slistBoards` 注释写明
-            // upCount/netInflow 一律不填），**不带行业/概念分类**（分类号在响应的 f13，不是每行字段）。
-            // 所以顺序 = 接口默认的"行业在前"，并靠成分股校验过滤掉概念/地域。
-            for (b in own) {
-                // 成分股要**分页取全**（`constituents(code, 200)` 只有 100 条/页、且按涨幅排序，
-                // 132 只成分的板块里本股经常不在前 100 —— 2026-11-28 实测 L2 命中率 5% 的根因之一）。
-                val full = repo.constituentsFull(b.code, ConstituentSort.CAP)
-                if (full is Result.Err && membersErr == null) {
-                    membersErr = full.message.ifBlank { "成分股接口未返回" }
-                }
-                val okRows = (full as? Result.Ok)?.value?.rows.orEmpty()
-                if (okRows.size > 1 && okRows.any { it.secid == secid }) {
-                    hit = b
-                    members = okRows
-                    val n = (full as? Result.Ok)?.value?.note?.takeIf { it.isNotBlank() }
-                    if (n != null) peerNote = n
-                    break
-                }
-            }
-        }
-        // ② 退路：扫前 12 个行业板块找包含本股的（命中率实测 5%，只在反查没拿到时用）
-        if (hit == null && !noBoardsMarket) {
-            val industries = repo.boards(BoardKind.INDUSTRY, 40).getOrNull().orEmpty()
-            for (b in industries.take(12)) {
-                val m = repo.constituents(b.code, 40).getOrNull().orEmpty()
-                if (m.size > 1 && m.any { it.secid == secid }) {
-                    hit = b; members = m; break
-                }
-            }
-        }
-        if (hit != null) {
-            peers = members.filter { it.secid != secid }
-            boardName = hit.name
-        } else if (noBoardsMarket) {
-            peersNote = PeersNote.MarketNoBoards
-        } else {
-            // 反查 + 扫描法都没命中：按**实际发生过的事**分态（不许一律说"没行业"）。
-            peersNote = when {
-                lookupErr != null -> PeersNote.LookupFailed(lookupErr!!)
-                lookupEmpty -> PeersNote.NoIndustry
-                membersErr != null -> PeersNote.MembersFailed(membersErr!!)
-                else -> PeersNote.ScanMissed
-            }
-        }
+        val (peers, boardName, peersNote) = loadMetricsPeers(repo, secid, forcePeers.getAndSet(false))
         // 财报单独拿 Result：**不能只取 getOrNull()**，否则"接口失败"和"该市场确实没有财报"
         // 都变成 null，界面只能给同一句话（tdx 审计 P1-3）。
         val fin = repo.financials(secid)
@@ -209,12 +121,9 @@ fun MetricsScreen(state: AppState, secid: String, name: String) {
         //   指数 → known=false「该标的是价格指数」；无已实施记录 → known=false「没有已实施的分红记录」；
         //   取不到 → Err（界面说"可重试"，不能说成"没分红"）。
         val div = repo.dividendsEx(secid, DIVIDEND_ROWS)
-        // 个股异动原因（同花顺 `special-data/anomaly-analysis-stock`，只认沪深北）。
-        // 2026-11-29 实测：`anomaly-analysis-stock` 与 `anomaly-analysis-list`（含 tag_codes=LIMIT_UP）
-        // 在**非交易时段**都回 `code=0 + item=[]`（timestamp 是请求时刻），即"当日数据暂不可用"
-        // 也走成功空表 —— 所以这里不把空表说成"这票没有异动"，只在**有异动**时才额外打一次，
-        // 且文案明确写"本轮扫描没有返回当日异动记录（盘后可能为空）"。
+        // 异动仅覆盖当日，按请求返回时的 A 股时段解释空表。
         val anomaly = repo.anomalies(listOf(secid))
+        val anomalySession = MarketClock.sessionState().session
         // 报价优先取详情里的那一条；详情没有时再单独拉报价。两条路分别保留失败原因，
         // 否则界面只能说「这次没有拿到报价」，说不出是详情失败还是报价失败。
         val fallbackQuoteRes: Result<List<Quote>>? =
@@ -250,6 +159,7 @@ fun MetricsScreen(state: AppState, secid: String, name: String) {
             anomalies = anomaly.getOrNull(),
             anomalyError = (anomaly as? Result.Err)?.message,
             anomalyLoaded = true,
+            anomalySession = anomalySession,
             loaded = true,
         )
         // m-7：整页失败态以前**不可达**——这个 lambda 末尾永远是 `Result.Ok(...)`，
@@ -264,7 +174,8 @@ fun MetricsScreen(state: AppState, secid: String, name: String) {
             val why = listOfNotNull(
                 quoteErr?.takeIf { it.isNotBlank() }?.let { "报价：$it" },
                 barsErr?.let { "日线：$it" },
-                lookupErr?.let { "同业：$it" },
+                (peersNote as? PeersNote.LookupFailed)?.let { "同业：${it.message}" },
+                (peersNote as? PeersNote.MembersFailed)?.let { "同业：${it.message}" },
                 (fin as? Result.Err)?.message?.takeIf { it.isNotBlank() }?.let { "财报：$it" },
             ).joinToString("；")
             Result.Err(
@@ -284,7 +195,7 @@ fun MetricsScreen(state: AppState, secid: String, name: String) {
 
     // 数据（或错误）落地 = 这次重跑已经回来，下拉指示器收回（不是定时器）
     androidx.compose.runtime.LaunchedEffect(retry, data, error) {
-        if (refreshing) refreshing = false
+        if (refreshing && (data.loaded || error != null)) refreshing = false
     }
 
 
@@ -466,7 +377,7 @@ fun MetricsScreen(state: AppState, secid: String, name: String) {
             item {
                 Column(Modifier.fadeSlideIn(6)) {
                     SectionHeader("个股异动原因")
-                    AnomalyCard(data.anomalies, data.anomalyError, data.anomalyLoaded)
+                    AnomalyCard(data.anomalies, data.anomalyError, data.anomalyLoaded, data.anomalySession) { retry++ }
                 }
             }
 
@@ -515,6 +426,7 @@ private data class MetricsData(
     val anomalies: com.ceres.data.hithink.AnomalyList? = null,
     val anomalyError: String? = null,
     val anomalyLoaded: Boolean = false,
+    val anomalySession: MarketClock.Session? = null,
     /** 这一轮取数是否已经回来（成功或失败）。false = 首载中，不能当成「确实没有」。 */
     val loaded: Boolean = false,
 )
@@ -522,13 +434,13 @@ private data class MetricsData(
 /** 分红记录最多展示几期：源一次可给 80，界面上超过 10 期就没人在看了。 */
 private const val DIVIDEND_ROWS = 10
 
+internal fun AnomalyList.isNormalMetricsEmpty(): Boolean =
+    known && rows.isEmpty() && requested == 1 && notCn == 0 && dropped == 0
 
-private sealed interface PeersNote {
-    data class LookupFailed(val message: String) : PeersNote
-    data object NoIndustry : PeersNote
-    data class MembersFailed(val message: String) : PeersNote
-    data object ScanMissed : PeersNote
-    data object MarketNoBoards : PeersNote
+internal fun metricsEmptyAnomalyText(session: MarketClock.Session?): String = when (session) {
+    MarketClock.Session.PRE_OPEN -> "查询时尚未开盘，暂无当日异动解读。"
+    MarketClock.Session.NON_TRADE_DAY -> "查询日为非交易日，暂无当日异动解读。"
+    else -> "同花顺本次未返回当日异动解读，不代表没有异动。"
 }
 
 /** 缺口的性质：本次失败可重试 / 该市场或该源根本没有这项能力 / 成功但为空或样本不足。 */
@@ -605,13 +517,13 @@ private fun metricsGaps(d: MetricsData): List<GapRow> {
     if (d.loaded && d.peers.isEmpty()) {
         when (val n = d.peersNote) {
             is PeersNote.MarketNoBoards ->
-                out += GapRow("同业对比", GapKind.UNSUPPORTED, "该市场的板块腿未接入（数据源有港美分类，是本应用这条腿没接）")
+                out += GapRow("同业对比", GapKind.UNSUPPORTED, "本应用暂未接入该市场的行业分类。")
             is PeersNote.LookupFailed ->
                 out += GapRow("同业对比", GapKind.NOT_FETCHED, "行业归属反查失败：${n.message}")
             is PeersNote.MembersFailed ->
-                out += GapRow("同业对比", GapKind.NOT_FETCHED, "拿到板块但成分股失败：${n.message}")
+                out += GapRow("同业对比", GapKind.NOT_FETCHED, listOfNotNull(d.boardName, n.message).joinToString(" · "))
             PeersNote.NoIndustry ->
-                out += GapRow("同业对比", GapKind.EMPTY, "反查成功，但该股没有行业分类")
+                out += GapRow("同业对比", GapKind.EMPTY, "未返回可确认的行业分类。")
             PeersNote.ScanMissed ->
                 out += GapRow("同业对比", GapKind.NOT_FETCHED, "反查拿到板块，但成分股列表里没找到它")
             null ->
@@ -658,14 +570,10 @@ private fun metricsGaps(d: MetricsData): List<GapRow> {
         when {
             err != null -> out += GapRow("个股异动原因", gapKindOf(err), "异动接口：$err")
             list == null -> out += GapRow("个股异动原因", GapKind.EMPTY, "接口成功返回，但没有异动结果")
-            list.rows.isEmpty() -> {
-                if (list.notCn > 0) {
-                    out += GapRow("个股异动原因", GapKind.UNSUPPORTED, "该市场不在覆盖范围（接口只覆盖沪深北，非沪深北被滤掉 ${list.notCn} 只）")
-                } else {
-                    val detail = list.note.ifBlank { "本轮没有返回当日异动记录（盘后/非交易日可能为空）" }
-                    out += GapRow("个股异动原因", GapKind.EMPTY, detail)
-                }
-            }
+            list.isNormalMetricsEmpty() -> Unit
+            list.rows.isEmpty() && list.notCn > 0 ->
+                out += GapRow("个股异动原因", GapKind.UNSUPPORTED, "仅支持沪深北股票。")
+            list.rows.isEmpty() -> out += GapRow("个股异动原因", GapKind.NOT_FETCHED, "未获得有效的查询结果。")
         }
     }
     return out
@@ -684,11 +592,11 @@ private fun MetricsGapSummary(rows: List<GapRow>) {
                 color = cs.onSurface,
                 modifier = Modifier.weight(1f),
             )
-            Tag(if (rows.isEmpty()) "六块都取到" else "${rows.size} 块有缺口", if (rows.isEmpty()) pal.flat else pal.accent)
+            Tag(if (rows.isEmpty()) "暂无缺口" else "${rows.size} 块有缺口", if (rows.isEmpty()) pal.flat else pal.accent)
         }
         Spacer(Modifier.height(8.dp))
         if (rows.isEmpty()) {
-            EmptyLine("报价 / 日线 / 同业 / 财报 / 分红 / 异动 六块都成功返回了；个别格为空时会在各自卡片里标出（不是 0）。")
+            EmptyLine("各项查询均已返回。异动仅查当日，未返回记录不代表没有异动。")
         } else {
             rows.forEachIndexed { i, r ->
                 if (i > 0) Spacer(Modifier.height(7.dp))
@@ -717,7 +625,7 @@ private fun MetricsGapSummary(rows: List<GapRow>) {
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                "未取到 = 这次失败，点对应卡片的重试可重新拉；不支持 = 该市场/该源没有这项能力，重试不会变；破折号表示缺值，不代表 0。",
+                "未取到时可稍后重试。破折号表示缺值，不代表 0。",
                 style = MaterialTheme.typography.labelSmall,
                 color = cs.onSurfaceVariant,
                 lineHeight = 15.sp,
@@ -866,27 +774,28 @@ private fun ValuationCard(q: Quote?, error: String? = null, onRetry: () -> Unit 
         }
         // 列数在约束里算（`maxWidth` 才是这一格的真实可用宽度；fontScale 从 density 取）
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val perRow = statColumns(maxWidth.value, fs, max = wantCols)
-        cells.chunked(perRow).forEachIndexed { rowIdx, row ->
-            if (rowIdx > 0) Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                row.forEach { (label, value) ->
-                    val money = label == "总市值" || label == "流通市值" || label == "成交额"
-                    val color = when (label) {
-                        "涨停价" -> pal.up
-                        "跌停价" -> pal.down
-                        else -> Color.Unspecified
+            val perRow = statColumns(maxWidth.value, fs, max = wantCols)
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                cells.chunked(perRow).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        row.forEach { (label, value) ->
+                            val money = label == "总市值" || label == "流通市值" || label == "成交额"
+                            val color = when (label) {
+                                "涨停价" -> pal.up
+                                "跌停价" -> pal.down
+                                else -> Color.Unspecified
+                            }
+                            StatCell(
+                                label, value, Modifier.weight(1f), color,
+                                // 值缺失时别印「— USD」：读起来像单位丢了，实际是本市场不提供这格
+                                suffix = if (money && value != "—") cc else null,
+                            )
+                        }
+                        // 行不满时补空位，保持列宽对齐（例如港美最后一行的「昨收/成交额」只有两格）
+                        repeat(perRow - row.size) { Spacer(Modifier.weight(1f)) }
                     }
-                    StatCell(
-                        label, value, Modifier.weight(1f), color,
-                        // 值缺失时别印「— USD」：读起来像单位丢了，实际是本市场不提供这格
-                        suffix = if (money && value != "—") cc else null,
-                    )
                 }
-                // 行不满时补空位，保持列宽对齐（例如港美最后一行的「昨收/成交额」只有两格）
-                repeat(perRow - row.size) { Spacer(Modifier.weight(1f)) }
             }
-        }
         }
         val missingCells = cells.filter { it.second == "—" }.map { it.first }
         if (missingCells.isNotEmpty()) {
@@ -903,7 +812,7 @@ private fun ValuationCard(q: Quote?, error: String? = null, onRetry: () -> Unit 
         Spacer(Modifier.height(10.dp))
         // 口径必须标来源（m-1）：这一格不是"TTM"，也不能保证整格都是同一口径。
         Text(
-            "口径：市盈率取自主源 f9（动态 PE，按当期年化折算）；主源为空时由备用源补 TTM —— 两种口径可能混在同一格里，所以这里不标 TTM。",
+            "市盈率优先采用动态 PE，缺失时可能使用近 12 个月的滚动市盈率（TTM）。",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             lineHeight = 15.sp,
@@ -916,10 +825,8 @@ private fun ValuationCard(q: Quote?, error: String? = null, onRetry: () -> Unit 
         // 真相是**腿**不同：估值腿（这条）不给，个股页那个数是用**分红腿**的记录算出来的。
         // 所以这里改说"这条腿不给 + 哪里能给"，别把"这条腿没有"写成"这个数据源没有"。
         CapabilityNote(
-            title = "市销率、EV/EBITDA：估值腿不给（股息率见个股页）",
-            detail = "估值腿只给总市值/流通市值/PE/PB/换手/振幅六项，PS 与 EV/EBITDA 需要财报明细口径，免费通道不给。" +
-                "股息率这条腿也不给，但个股页会按分红记录另算一个（口径是\"每股分红 ÷ 现价\"，" +
-                "与估值源的 TTM 口径不同，看到数不一样不是谁算错了）。",
+            title = "本页暂不提供市销率和 EV/EBITDA",
+            detail = "股息率可在个股页查看，按每股分红与现价计算，可能与滚动股息率不同。",
             compact = true,
         )
     }
@@ -930,34 +837,27 @@ private fun PeerCard(q: Quote?, peers: List<Quote>, boardName: String?, note: Pe
     val pal = Pal.current
     OsCard(Modifier.fillMaxWidth()) {
         if (peers.isEmpty()) {
-            // 四态分开说（不许合成一句"暂无同业"）：
-            //   接口挂了 ≠ 该股没有行业分类 ≠ 取到了板块但成分股没回来 ≠ 旧扫描法没扫到
             when (note) {
                 is PeersNote.LookupFailed -> CapabilityNote(
-                    title = "没能查到该股的行业归属（数据源暂时不可用）",
-                    detail = "反查接口这次没返回：${note.message}。这是「没取到」，不是「这只票没有行业分类」。",
+                    title = "暂时无法确认所属行业",
+                    detail = note.message,
                     actionLabel = if (onRetry != null) "重试" else null,
                     onAction = onRetry,
                 )
                 PeersNote.NoIndustry -> CapabilityNote(
-                    title = "该股暂无行业分类",
-                    detail = "反查成功，但数据源没有给它归入任何行业板块（指数、ETF、次新股常见）。" +
-                        "没有分类就没法算同业中位数，这里不做替代估算。",
+                    title = "未返回可确认的行业分类",
+                    detail = "不使用概念或地域板块代替行业。",
                     kind = CapabilityKind.MISSING,
                 )
                 is PeersNote.MembersFailed -> CapabilityNote(
-                    title = "拿到了板块「${boardName ?: "—"}」，但成分股没取到",
-                    detail = "成分股接口这次失败：${note.message}。板块归属是查到的，缺的只是成员列表。",
+                    title = "暂时无法进行同业对比",
+                    detail = note.message,
                     actionLabel = if (onRetry != null) "重试" else null,
                     onAction = onRetry,
                 )
                 PeersNote.ScanMissed, null -> CapabilityNote(
-                    // ⚠️ 旧文案说"用的是扫前 12 个板块的旧办法，等反查接口接上后这一态会消失"——
-                    // 反查 2026-11-29 已接线（命中 20/20），这句话既过期又许诺了一件不会发生的事（m-8）。
-                    // 现在这一态的含义只剩一个：「反查拿到了板块归属，但成分股里没找到它」。
-                    title = "这次没在所属板块的成分股里找到它",
-                    detail = "反查拿到了该股的板块归属，但这些板块的成分股列表里没有它（成分股接口可能只回了前几页）。" +
-                        "这是「这次没取到」，不是「这只票没有行业分类」—— 点重试会重新反查一次。",
+                    title = "行业成分与本股不匹配",
+                    detail = "本次未在行业成分中找到该股票，暂不计算中位数。",
                     actionLabel = if (onRetry != null) "重试" else null,
                     onAction = onRetry,
                 )
@@ -969,10 +869,8 @@ private fun PeerCard(q: Quote?, peers: List<Quote>, boardName: String?, note: Pe
                 // 是**我们的 `boards()` 这条腿没接**（对港/美/期恒 Err）。
                 // 所以这里不许写"港股美股没有行业分类"——那是把"我们没接"说成"数据源没有"。
                 PeersNote.MarketNoBoards -> CapabilityNote(
-                    title = "该市场的板块腿还没接入，同业中位数算不出来",
-                    detail = "港股/美股在数据源那边有自己的交易所行业分类（港股 `HK28 软件服务`、" +
-                        "美股 `US8 信息技术` 之类），但本应用的板块腿只接了东财 A 股行业，港美这条路还没通。" +
-                        "没有板块归属就没有同业样本，这里不做替代估算，也不会因为刷新而出现。",
+                    title = "本应用暂不支持该市场的同业对比",
+                    detail = "当前仅接入 A 股行业分类。",
                     kind = CapabilityKind.MISSING,
                 )
             }
@@ -1847,32 +1745,24 @@ private fun AnomalyCard(
     list: com.ceres.data.hithink.AnomalyList?,
     error: String?,
     loaded: Boolean,
+    session: MarketClock.Session?,
+    onRetry: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
     val pal = Pal.current
     OsCard(Modifier.fillMaxWidth()) {
         when {
             !loaded && list == null -> EmptyLine("正在取异动记录…")
-            error != null && list == null -> EmptyLine(
-                if (gapKindOf(error) == GapKind.UNSUPPORTED) "该源不提供个股异动原因：$error（不是没有异动）"
-                else "异动原因这次没取到：$error",
-            )
-            list == null -> EmptyLine("异动原因这次没取到（接口未返回结果，不是没有异动）")
-            list.rows.isEmpty() -> {
-                EmptyLine(
-                    if (list.notCn > 0) "该市场不提供个股异动原因：接口只覆盖沪深北（非沪深北被滤掉 ${list.notCn} 只，不是没有异动）"
-                    else "本轮没有返回当日异动记录（该接口只覆盖当日、盘后与非交易日可能为空）",
-                )
-                if (list.note.isNotBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        list.note,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
-                        color = cs.onSurfaceVariant.copy(alpha = 0.8f),
-                        lineHeight = 14.sp,
-                    )
+            error != null -> {
+                EmptyLine(error)
+                if (gapKindOf(error) != GapKind.UNSUPPORTED) {
+                    Spacer(Modifier.height(8.dp))
+                    OsButton("重试", onClick = onRetry, style = OsButtonStyle.Tonal)
                 }
             }
+            list == null -> EmptyLine("未获得有效的查询结果。")
+            list.isNormalMetricsEmpty() -> EmptyLine(metricsEmptyAnomalyText(session))
+            list.rows.isEmpty() -> EmptyLine(if (list.notCn > 0) "仅支持沪深北股票。" else "未获得有效的查询结果。")
             else -> list.rows.forEachIndexed { idx, a ->
                 if (idx > 0) {
                     Spacer(Modifier.height(9.dp))

@@ -451,6 +451,8 @@ data class Board(
      * 东财来自 clist `f6`、通达信来自板块行 `amount`、新浪来自板块行第 8 列；0 = 该源没给。
      */
     val amount: Double = 0.0,
+    /** 仅源明确给出的板块分类；旧缓存和分类不明的来源不猜。 */
+    val boardKind: BoardKind? = null,
 )
 
 enum class RankKind { GAINERS, LOSERS, TURNOVER, AMOUNT, NET_INFLOW }
@@ -1629,6 +1631,11 @@ data class Constituents(
      * 市值序取前 300 仍偏 +11.5%，**换排序救不了，只有翻页到全量才行**。
      */
     val complete: Boolean get() = totalKnown && rows.size >= total
+
+    /** 统计用的成分全集：不能用重复、截断或无身份的行凑足总数。 */
+    val exactMembership: Boolean get() = complete && rows.size == total && note.isBlank() &&
+        rows.all { it.code.isNotBlank() && it.secid.substringAfter('.', "") == it.code } &&
+        rows.map { it.secid }.toSet().size == total
 
     /** 抬头文案：「共 86 只 · 取前 12 只」/「取前 12 只」（总数未知时不说总数）。 */
     fun headline(count: Int = rows.size): String =
