@@ -227,18 +227,10 @@ fun ProfileScreen(state: AppState) {
                     tint = Color(0xFF6B7280),
                     onClick = { state.push(Route.About) },
                 )
-                Divider()
-                LinkRow(
-                    icon = Icons.Filled.Info,
-                    title = "开源许可",
-                    value = "AGPL-3.0",
-                    tint = Color(0xFF9CA3AF),
-                    onClick = { state.push(Route.About) },
-                )
             }
             Spacer(Modifier.height(18.dp))
             Text(
-                "本应用以 AGPL-3.0 协议开源；行情数据来自公开接口，可能存在延迟或缺失，仅供研究与学习，不构成投资建议。",
+                "行情数据来自公开接口，可能存在延迟或缺失，仅供研究与学习，不构成投资建议。",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
                 textAlign = TextAlign.Center,
