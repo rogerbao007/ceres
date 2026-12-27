@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <domain-config cleartextTrafficPermitted="true">
+
+        <domain includeSubdomains="true">qt.gtimg.cn</domain>
+        <domain includeSubdomains="true">smartbox.gtimg.cn</domain>
+        <domain includeSubdomains="true">ifzq.gtimg.cn</domain>
+        <domain includeSubdomains="true">proxy.finance.qq.com</domain>
+        <domain includeSubdomains="true">web.ifzq.gtimg.cn</domain>
+
+        <domain includeSubdomains="true">hq.sinajs.cn</domain>
+        <domain includeSubdomains="true">money.finance.sina.com.cn</domain>
+
+        <domain includeSubdomains="true">push2.eastmoney.com</domain>
+        <domain includeSubdomains="true">push2his.eastmoney.com</domain>
+        <domain includeSubdomains="true">newsapi.eastmoney.com</domain>
+        <domain includeSubdomains="true">searchapi.eastmoney.com</domain>
+
+        <domain includeSubdomains="true">d.10jqka.com.cn</domain>
+
+        <domain includeSubdomains="true">eastmoney.com</domain>
+        <domain includeSubdomains="true">sina.com.cn</domain>
+        <domain includeSubdomains="true">sina.cn</domain>
+        <domain includeSubdomains="true">10jqka.com.cn</domain>
+        <domain includeSubdomains="true">cls.cn</domain>
+        <domain includeSubdomains="true">stcn.com</domain>
+        <domain includeSubdomains="true">cs.com.cn</domain>
+        <domain includeSubdomains="true">cnstock.com</domain>
+        <domain includeSubdomains="true">yicai.com</domain>
+        <domain includeSubdomains="true">jiemian.com</domain>
+        <domain includeSubdomains="true">21jingji.com</domain>
+        <domain includeSubdomains="true">nbd.com.cn</domain>
+        <domain includeSubdomains="true">hexun.com</domain>
+        <domain includeSubdomains="true">jrj.com.cn</domain>
+        <domain includeSubdomains="true">cnfol.com</domain>
+        <domain includeSubdomains="true">wallstreetcn.com</domain>
+        <domain includeSubdomains="true">thepaper.cn</domain>
+    </domain-config>
+</network-security-config>

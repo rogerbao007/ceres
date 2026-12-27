@@ -1,0 +1,140 @@
+# 对外发布树的 CI（仓外文件，放进发布树的 .github/workflows/ 即可）。
+#
+# 与私有仓 ci.yml 的区别：这里只依赖 GitHub 托管 runner 的现成环境（JDK 17 + Gradle 8.9 +
+# 镜像自带 Android SDK），不复制内部治理脚本、不用自托管 runner、不做任何密钥注入。
+# 所有 uses 固定到 40 位 SHA（注释标 tag）；依赖首次必须在线解析，不要 --offline。
+#
+# 放置：改名成 .github/workflows/ci.yml，或直接以 public-ci.yml 放进去（GitHub 两者都认）。
+
+name: public-ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: lint + assemble + compile + probes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        # actions/checkout v4.4.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # 守卫：构建文件里不许有宿主机绝对路径；不许自托管 runner；keystore/私钥不许入库。
+      # 正则写成不会匹配自身文本的形状（`/vol[12]/`、`"self""-hosted"`），否则本文件自己会被判红。
+      - name: Guard - host paths, runner type, private keys
+        shell: bash
+        run: |
+          set -uo pipefail
+          RE_PATH='(/vol[12]/|/Users/[^ /]+/|C:[\\]+Users[\\]+)'
+          fail=0
+
+          build_files=(gradlew settings.gradle.kts build.gradle.kts gradle.properties
+                       version.properties app/build.gradle.kts preview/build.gradle.kts)
+          if m=$(git grep -nI -E "$RE_PATH" -- "${build_files[@]}" ':(glob)**/*.sh' || true); [ -n "$m" ]; then
+            echo "$m" | head -20
+            echo "::error::构建文件或脚本里有宿主机绝对路径（换成环境变量/相对路径）"
+            fail=1
+          fi
+
+          SELF="self""-hosted"
+          if m=$(git grep -nI -E "^[^#]*runs-on:[^#]*${SELF}|^\\s*-\\s*${SELF}\\b" \
+                -- ':(glob).github/workflows/**' ":(exclude)public-ci.yml" || true); [ -n "$m" ]; then
+            echo "$m"
+            echo "::error::公开仓不允许自托管 runner（不可信 PR 代码会跑进维护者的机器）"
+            fail=1
+          fi
+
+          if m=$(git ls-files | grep -Ei '\.(jks|keystore|pem|key|p12|pfx)$|(^|/)(id_rsa|id_ed25519|keystore.properties)$' || true); [ -n "$m" ]; then
+            echo "$m"
+            echo "::error::发布树不得包含任何私钥/keystore"
+            fail=1
+          fi
+
+          # 只告警：托管 runner 首次没有 Gradle 缓存，--offline 会解析失败。
+          if m=$(git grep -nI -E '^[^#]*--offline' -- ':(glob)**/*.sh' || true); [ -n "$m" ]; then
+            echo "$m" | head -10
+            echo "::warning::脚本里有 --offline（发布 CI 必须在线解析依赖）"
+          fi
+
+          exit "$fail"
+
+      - name: Set up JDK 17
+        # actions/setup-java v5.7.0
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        # gradle/actions/setup-gradle v3.5.0
+        uses: gradle/actions/setup-gradle@d9c87d481d55275bb5441eef3fe0e46805f9ef70
+        with:
+          gradle-version: '8.9'
+          cache-read-only: false
+          validate-wrappers: false
+
+      - name: Environment facts
+        shell: bash
+        run: |
+          java -version 2>&1 | head -2
+          gradle --version | sed -n '3,8p'
+          echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+          ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" 2>/dev/null || true
+
+      - name: Check locked Android dependencies
+        run: gradle :app:checkLockedGraphs --console=plain
+
+      - name: Lint (app:lintDebug)
+        shell: bash
+        run: gradle :app:lintDebug --console=plain --stacktrace
+
+      - name: Assemble debug APK (app:assembleDebug)
+        shell: bash
+        run: gradle :app:assembleDebug --console=plain --stacktrace
+
+      - name: Compile preview module (preview:compileKotlin)
+        shell: bash
+        run: gradle :preview:compileKotlin --console=plain --stacktrace
+
+      # 两项零网络回归探针（本轮新增）；失败时探针自身 exit 1。证据落在 preview/build/*.txt。
+      - name: Probe - LocaleFormat
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle :preview:probe -PprobeMain=com.ceres.preview.LocaleFormatProbeKt --console=plain --stacktrace
+          cat preview/build/locale-format-probe.txt
+
+      - name: Probe - AlertRetarget
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle :preview:probe -PprobeMain=com.ceres.preview.AlertRetargetProbeKt --console=plain --stacktrace
+          cat preview/build/alert-retarget.txt
+
+      - name: Probe evidence
+        if: always()
+        shell: bash
+        run: |
+          {
+            for f in preview/build/locale-format-probe.txt preview/build/alert-retarget.txt; do
+              echo "### $f"
+              if [ -f "$f" ]; then tail -n 40 "$f"; else echo "(missing)"; fi
+              echo
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

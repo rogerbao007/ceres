@@ -1,0 +1,16 @@
+name: 缺陷反馈
+description: 请先脱敏。安全问题请按 SECURITY.md 私密报告。
+body:
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤、期望和实际行为
+      description: 使用公开示例，不要上传自选、持仓、设备标识、凭据或原始日志。
+    validations:
+      required: true

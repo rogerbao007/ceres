@@ -1,0 +1,64 @@
+# Baseline profile：启动 + 首屏（自选）冷路径的高频类/方法。
+#
+# 本文件由 AGP 在 assemble 时转成 `assets/dexopt/baseline.prof`（HSPL 文本 → 二进制 profile），
+# 首启由 `AotWarmup` 交给 `androidx.profileinstaller` 写入 code-cache，系统空闲时按它做
+# `speed-profile` 编译。**注意：这不是 everything 模式**，只覆盖这里列出的方法（详见 docs/aot.md）。
+#
+# 格式：每行一条规则，`HSPL` + 类描述符（`Lcom/foo/Bar;`），可选 `->方法名(参数)返回` 精确到方法。
+# 只写类描述符 = 该类的全部方法都算热。
+#
+# 维护纪律：
+#   1. 只加「启动到首帧」以及首屏滚动会反复走到的类，别把整个 ui/** 都塞进来（profile 越大，
+#      编译越慢、收益越摊薄）。
+#   2. 类改名/删类后要同步删这里，否则规则指向不存在的类（不影响运行，但白占字节）。
+#   3. 这是**手工规则**，不是录制的真实覆盖度；`docs/aot.md` §5 写明后续用真机录制补充。
+
+# ---- 进程/界面入口 ----
+Lcom/ceres/android/CeresApp;
+Lcom/ceres/android/MainActivity;
+HSPLcom/ceres/android/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/ceres/android/MainActivity;-><init>()V
+Lcom/ceres/android/AotWarmup;
+Lcom/ceres/android/MiSansFontsKt;
+Lcom/ceres/android/AndroidPrefsStore;
+Lcom/ceres/android/AndroidWatchlistStore;
+Lcom/ceres/android/WebViewHostKt;
+Lcom/ceres/android/AndroidWebContentHost;
+Lcom/ceres/android/SplashScreenKt;
+
+# ---- 主题/偏好（首帧前就要装配） ----
+Lcom/ceres/ui/theme/DisplayPrefs;
+Lcom/ceres/ui/theme/DesignTokensKt;
+Lcom/ceres/ui/theme/StockColorsKt;
+Lcom/ceres/ui/theme/OsShapes;
+Lcom/ceres/ui/theme/OsFonts;
+
+# ---- 应用骨架与状态 ----
+Lcom/ceres/ui/AppKt;
+Lcom/ceres/ui/AppState;
+Lcom/ceres/ui/data/WatchlistStore;
+Lcom/ceres/ui/data/WatchlistStorage;
+
+# ---- 首屏（自选）与它用到的组件 ----
+Lcom/ceres/ui/screen/WatchlistScreenKt;
+Lcom/ceres/ui/screen/WatchlistCategoriesKt;
+Lcom/ceres/ui/component/CommonKt;
+Lcom/ceres/ui/component/LoadKt;
+Lcom/ceres/ui/chart/ChartsKt;
+
+# ---- 数据层冷启动路径（仓储装配 + 首屏取数 + 解析） ----
+Lcom/ceres/data/SwitchableRepository;
+Lcom/ceres/data/MarketMode;
+Lcom/ceres/data/HybridRepository;
+Lcom/ceres/data/eastmoney/EastmoneyRepository;
+Lcom/ceres/data/eastmoney/Em;
+Lcom/ceres/data/eastmoney/EmCircuit;
+Lcom/ceres/data/Json;
+Lcom/ceres/data/ModelKt;
+
+# ---- 首屏取数的高频方法（精确到方法，比整类更省） ----
+HSPLcom/ceres/data/eastmoney/EastmoneyRepository;->quotes(Ljava/util/List;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+HSPLcom/ceres/data/eastmoney/EastmoneyRepository;->indices(Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
+HSPLcom/ceres/data/eastmoney/EastmoneyRepository;->trends(Ljava/lang/String;ILkotlin/coroutines/Continuation;)Ljava/lang/Object;
+HSPLcom/ceres/data/eastmoney/EastmoneyRepository;->bars(Ljava/lang/String;IILkotlin/coroutines/Continuation;)Ljava/lang/Object;
+HSPLcom/ceres/data/SwitchableRepository;->quotes(Ljava/util/List;Lkotlin/coroutines/Continuation;)Ljava/lang/Object;
