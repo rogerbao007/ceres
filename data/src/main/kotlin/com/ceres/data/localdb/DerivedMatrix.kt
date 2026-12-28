@@ -8,6 +8,8 @@ import com.ceres.data.localdb.AdjFactors
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * 量化选股用的**全市场派生指标矩阵**：一次算好、批量读。
@@ -266,14 +268,10 @@ object DerivedMatrix {
                 if (code.length == 6) secid to code else null
             }
         } else {
-            val out = ArrayList<Pair<String, String>>(6000)
-            for (m in intArrayOf(0, 1, 2)) {
-                val ds = "bars-day-$m-raw"
-                val idx = db.datasetIds().firstOrNull { it == ds } ?: continue
-                db.codesIn(ds).forEach { code -> out.add("$m.$code" to code) }
-                if (idx.isEmpty()) continue
-            }
-            out
+            val universe = MaintenanceState(db).universe()
+            db.dailyEntries().filter { (id, e) ->
+                e.lastDay <= asOfDay && (universe == null || id in universe)
+            }.keys.map { it to it.substringAfter('.') }
         }
         if (targets.isEmpty()) return Result.Err("本地库里没有任何日线数据（先建库再算矩阵）")
 
@@ -283,69 +281,40 @@ object DerivedMatrix {
         // 缺票/缺文件 → 空表 → TURNOVER5 仍为 null（不伪造 0）。
         val floatShares: Map<String, Long> = db.readFloatShares()
 
-        // ── 第一相：把每只票的 K 线读齐（IO 只能串行读库；GPU 要的是"读齐之后一次算"） ──
-        val cands = ArrayList<Cand>(targets.size)
+        // 5 年档全市场超过 600 万个 Bar，不得一起常驻 Android 堆。指标最多看 250 根及前收，
+        // 按批执行 GPU（或 CPU 回退），横截面排名仍只在全部行收齐后计算一次。
         var noBars = 0
-        for ((secid, code) in targets) {
-            val market = secid.substringBefore('.').toInt()
-            val res = db.readBarsEx("bars-day-$market-raw", code)
-            val bars = res?.bars
-            if (bars.isNullOrEmpty()) { noBars++; continue }
-            val series = factorsOf(market)?.of(code)?.let { AdjFactors.Series(it.events) }
-            cands.add(Cand(secid, bars, res.raw, series))
-        }
-
-        // ── 第二相：能上 GPU 就一波算完（带抽样复核），否则逐只 CPU（与历史行为一致） ──
         var tooShort = 0
         var noTurnover = 0
-        val rows = ArrayList<Row>(cands.size)
-        val impl = PanelAccel.impl
-        val accel = impl?.takeIf { cands.size >= PanelAccel.minCodes && it.available() }
-        if (accel == null && RuntimeLog.enabled) {
-            val why = when {
-                impl == null -> "未注入 GPU 实现"
-                cands.size < PanelAccel.minCodes -> "只数 ${cands.size} < ${PanelAccel.minCodes}"
-                else -> "设备不可用（" + impl.summary() + "）"
+        val rows = ArrayList<Row>(targets.size)
+        val accel = PanelAccel.impl?.takeIf { targets.size >= PanelAccel.minCodes && it.available() }
+        if (accel == null) PanelAccel.notePath("CPU（未启用或未达批量阈值）")
+        for (batch in targets.chunked(256)) {
+            val cands = ArrayList<Cand>(batch.size)
+            for ((secid, code) in batch) {
+                currentCoroutineContext().ensureActive()
+                val market = secid.substringBefore('.').toInt()
+                val res = db.readBarsEx("bars-day-$market-raw", code)
+                if (res == null || !res.raw || res.adjust != 0 || res.bars.isEmpty()) { noBars++; continue }
+                val bars = res.bars.takeLast(251)
+                val table = factorsOf(market)
+                val series = table?.takeIf { it.lastCheckedDay(code) >= LocalDbFormat.dayOf(bars.last().date) }
+                    ?.of(code)?.let { AdjFactors.Series(it.events) }
+                cands.add(Cand(secid, bars, true, series))
             }
-            RuntimeLog.event(RuntimeLog.Kind.LOCAL, "gpu-matrix", "CPU 路径：$why", 0, 0, true)
-        }
-        val gpuRows: List<Row?>? =
-            if (accel == null) {
-                PanelAccel.notePath(
-                    "CPU（" + (if (PanelAccel.impl == null) "未注入 GPU 实现"
-                                else "只数 ${cands.size} < ${PanelAccel.minCodes} 或设备不可用") + "）",
-                )
-                null
-            } else {
-                runCatching { gpuRows(accel, cands, floatShares) }.getOrElse {
-                    val what = it::class.simpleName + ": " + (it.message ?: "")
-                    PanelAccel.notePath("CPU（GPU 批量抛异常，已回退：" + what + "）")
-                    RuntimeLog.warn("gpu-matrix", "GPU 批量抛异常，整轮回退 CPU：$what")
-                    null
-                }
+            if (cands.isEmpty()) continue
+            val accelerated = accel?.let {
+                runCatching { gpuRows(it, cands, floatShares) }.getOrNull()?.takeIf { list -> list.size == cands.size }
             }
-
-        // gpuRows 失败时返回的是空列表/null（`accel.compute` 失败、抽样复核不一致、或抛异常）。
-        // 旧代码只判 `gpuRows != null`，空列表也会进这个分支 → `gpuRows[i]` 越界抛异常 →
-        // 整次 buildMatrix 抛到调用方（`kickMatrixBuild` 记「按需构建异常」）→ 派生矩阵永远建不出来
-        // → 打分覆盖 <50% 全部不可判（界面「—」+ 缺数据）。现在只认**完整长度**的 GPU 结果，
-        // 否则整轮回退 CPU（这条路径本来就是为"宁可慢不许给错数"准备的）。
-        if (gpuRows != null && gpuRows.size == cands.size) {
-            for (i in cands.indices) {
-                val row = gpuRows[i]
-                if (row == null) { tooShort++; continue }
-                if (row[Col.TURNOVER5] == null) noTurnover++
-                rows.add(row)
-            }
-        } else {
-            if (gpuRows != null) PanelAccel.notePath("CPU（GPU 返回行数 ${gpuRows.size}/${cands.size}，整轮回退）")
-            for (c in cands) {
-                val row = computeRow(c.secid, c.bars, c.raw, c.series, floatShares)
+            for ((i, c) in cands.withIndex()) {
+                val row = if (accelerated != null) accelerated[i]
+                    else computeRow(c.secid, c.bars, c.raw, c.series, floatShares)
                 if (row == null) { tooShort++; continue }
                 if (row[Col.TURNOVER5] == null) noTurnover++
                 rows.add(row)
             }
         }
+        currentCoroutineContext().ensureActive()
         if (rows.isEmpty()) return Result.Err("没有任何一只能算出指标（库里 ${targets.size} 只都缺数据）")
 
         val finalRows = withRelativeStrength(rows)
@@ -423,9 +392,9 @@ object DerivedMatrix {
      * 只省掉"没变的票"。真正省时间的场景是：盘中对自选子集刷新、或只有部分票补到了当天。
      */
     suspend fun refresh(db: LocalDb, date: String, codes: List<String>? = null): Result<Stats> {
-        val oldSnap = snap
-        val oldDay = ensureLoaded(db)?.asOf ?: 0
-        if (oldDay <= 0) return buildMatrix(db, date, codes)
+        val oldSnap = ensureLoaded(db)
+        val oldDay = oldSnap?.asOf ?: 0
+        if (oldDay <= 0 || codes == null) return buildMatrix(db, date)
         val asOfDay = LocalDbFormat.dayOf(date)
         val all = codes ?: db.codesIn("bars-day-2-raw").map { "2.$it" } +
             db.codesIn("bars-day-0-raw").map { "0.$it" } +
@@ -434,7 +403,7 @@ object DerivedMatrix {
             val market = secid.substringBefore('.').toIntOrNull() ?: return@filter false
             val code = secid.substringAfter('.')
             val last = db.entryOf("bars-day-$market-raw", code)?.lastDay ?: 0
-            last > oldDay
+            last >= oldDay || oldSnap?.rows?.containsKey(secid) != true
         }
         val startedAt = System.currentTimeMillis()
         if (stale.isEmpty()) {

@@ -178,7 +178,14 @@ class TdxClient(
      * 为什么不再多试：3s 超时 × 多台 × 多轮会让一次 UI 刷新拖到十几秒，
      * 个股页宁可显示"连接失败"也不要卡住。
      */
-    fun <T> request(command: Int, body: ByteArray, decoder: (ByteArray) -> T): T {
+    fun <T> request(command: Int, body: ByteArray, decoder: (ByteArray) -> T): T =
+        requestImpl(command, body, null, decoder)
+
+    /** 仅建库：每页只尝试一次，由外层共享退避后重试，避免传输层绕过发包预算。 */
+    internal fun historyPage(body: ByteArray, beforeSend: () -> Unit): ByteArray =
+        requestImpl(TdxCommand.KLINES, body, beforeSend) { it }
+
+    private fun <T> requestImpl(command: Int, body: ByteArray, beforeSend: (() -> Unit)?, decoder: (ByteArray) -> T): T {
         try {
             permits.acquire()
         } catch (e: InterruptedException) {
@@ -193,12 +200,13 @@ class TdxClient(
                 var lastError: Exception? = null
                 for (attempt in 0..1) {
                     try {
-                        return@synchronized execute(session, command, body, decoder)
+                        return@synchronized execute(session, command, body, beforeSend, decoder)
                     } catch (e: IOException) {
                         lastError = e
                         stats.incFailures()
                         log?.invoke("TDX 请求失败(0x%04x) 第${attempt + 1}次: ${e.message}".format(command))
                         if (RuntimeLog.enabled) RuntimeLog.warn("TDX", "I/O 失败 ${apiName(command)} 第${attempt + 1}次: ${e.message}")
+                        if (beforeSend != null) throw failHistoryPage(session, e)
                         handleFailure(session, "IO 异常")
                     } catch (e: TdxProtocolException) {
                         // 协议错误也按"这台服务器不可信"处理：换一台重试一次，仍失败就上抛
@@ -206,6 +214,7 @@ class TdxClient(
                         stats.incFailures()
                         log?.invoke("TDX 协议错误(0x%04x) 第${attempt + 1}次: ${e.message}".format(command))
                         if (RuntimeLog.enabled) RuntimeLog.warn("TDX", "协议错误 ${apiName(command)}: ${e.message}")
+                        if (beforeSend != null) throw failHistoryPage(session, e)
                         handleFailure(session, "协议错误")
                     }
                     if (attempt == 0) stats.incRetries()
@@ -218,15 +227,25 @@ class TdxClient(
         }
     }
 
-    private fun <T> execute(session: Session, command: Int, body: ByteArray, decoder: (ByteArray) -> T): T {
+    private fun failHistoryPage(session: Session, failure: Exception): Exception {
+        closeQuietly(session)
+        if (hosts.size > 1) {
+            hostIndex = (hostIndex + 1) % hosts.size
+            stats.incFailovers()
+        }
+        return failure
+    }
+
+    private fun <T> execute(session: Session, command: Int, body: ByteArray, beforeSend: (() -> Unit)?, decoder: (ByteArray) -> T): T {
 
         val t0 = System.nanoTime()
-        ensureConnected(session)
+        ensureConnected(session, singleHost = beforeSend != null)
         // 半死连接（对端已回收但本地 socket 还没报错）会表现为"握手状态丢失"，这里补一次
         if (!session.handshaken) handshake(session)
         val id = nextMsgId(session)
         val frame = TdxWire.buildRequest(id, command, body)
         val out = session.output ?: throw IOException("socket 未连接")
+        beforeSend?.invoke()
         out.write(frame)
         out.flush()
         val payload = readPayload(session, id, command)
@@ -276,7 +295,7 @@ class TdxClient(
      * 建立连接 + 握手（如果还没握手）。
      * 连接超时与读超时统一用 [timeoutMs]：局域网外的公网服务器实测 connect 30~120ms，3s 足够判死。
      */
-    private fun ensureConnected(session: Session) {
+    private fun ensureConnected(session: Session, singleHost: Boolean = false) {
         val s = session.socket
         if (s?.isConnected == true && s?.isClosed == false) {
             // 空闲太久先心跳，避免服务端已回收连接而我们不知道
@@ -286,18 +305,18 @@ class TdxClient(
         closeQuietly(session)
         var lastError: Exception? = null
         // 从当前索引起，最多绕一圈尝试所有服务器
-        for (offset in hosts.indices) {
+        for (offset in if (singleHost) 0..0 else hosts.indices) {
             val idx = (hostIndex + offset) % hosts.size
             val host = hosts[idx]
             val switchStart = System.currentTimeMillis()
             try {
                 val sock = Socket()
+                session.socket = sock // connect 失败时也由 closeQuietly 回收
                 sock.tcpNoDelay = true // 行情报文小，关掉 Nagle 能把往返再压几毫秒
                 sock.soTimeout = timeoutMs
                 val t0 = System.nanoTime()
                 sock.connect(InetSocketAddress(host.host, host.port), timeoutMs)
                 val ms = (System.nanoTime() - t0) / 1_000_000
-                session.socket = sock
                 session.input = sock.getInputStream()
                 session.output = sock.getOutputStream()
                 session.msgId = 1
@@ -313,7 +332,7 @@ class TdxClient(
                 lastError = e
                 closeQuietly(session)
                 // 只要还有下一台可试，这就是一次真实的"切换"，耗时从发现故障算到换手结束
-                if (offset < hosts.size - 1) {
+                if (!singleHost && offset < hosts.size - 1) {
                     stats.incFailovers()
                     stats.lastFailoverMs = System.currentTimeMillis() - switchStart
                 }
@@ -321,7 +340,7 @@ class TdxClient(
             } catch (e: TdxProtocolException) {
                 lastError = e
                 closeQuietly(session)
-                if (offset < hosts.size - 1) {
+                if (!singleHost && offset < hosts.size - 1) {
                     stats.incFailovers()
                     stats.lastFailoverMs = System.currentTimeMillis() - switchStart
                 }

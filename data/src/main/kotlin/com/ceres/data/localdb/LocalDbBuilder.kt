@@ -5,6 +5,15 @@ import com.ceres.data.clock.MarketClock
 import com.ceres.data.local.BarsGate
 import com.ceres.data.diag.RuntimeLog
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import com.ceres.data.perf.CapacityLedger
 import com.ceres.data.perf.Pools
@@ -35,14 +44,26 @@ class LocalDbBuilder(
      * `BarsFreshness.merge` 的重叠比价启发式。接线见 `BaostockFactors.rebaseSignal`。
      */
     private val rebaseSignal: (suspend (String) -> Double?)? = null,
+    /** 服务层传入已核实的短历史票，启用定稿日缺口复核；独立建库器保留原有按末日续传语义。 */
+    private val checked: Set<String>? = null,
+    private val clock: MarketClock.ClockNow = MarketClock.now(),
+    /** 软截止：停止接收新票或新页，已完成的整票仍提交。 */
+    private val stopAfter: () -> Boolean = { false },
 ) {
 
     @Volatile
     private var cancelled = false
 
 
-    @Volatile
-    private var rateNow: Double = ratePerSec
+    private val ceiling = if (fetcher is PagedBarFetcher) {
+        ratePerSec.takeIf { it > 0 }?.coerceAtMost(DEFAULT_RATE_PER_SEC) ?: DEFAULT_RATE_PER_SEC
+    } else ratePerSec
+    @Volatile private var rateNow: Double = ceiling
+    private val gate = if (fetcher is PagedBarFetcher) sharedGate else Gate()
+    private class Gate { var next: Long? = null }
+    private class Stopped : Exception()
+    private var requests = 0
+    private var pauseUntil: Long? = null
 
     /** 连续失败次数（只记"网络/权限"这类**源侧**失败；无此票/解析不算撞墙）。 */
     private var consecThrottleFail = 0
@@ -76,10 +97,7 @@ class LocalDbBuilder(
 
 
 
-    /** 下一只票最早什么时候可以发（单调时钟，ms）。逐只对齐而不是按批补时间，见 [pace]。 */
-    private var nextSendAtMs = 0L
-
-    /** 取消：**每批检查一次**，当前批会跑完并落盘（保证索引与 pack 一致）。 */
+    /** 取消会阻止待发页和重试；已经完成的票仍提交。 */
     fun cancel() {
         cancelled = true
     }
@@ -110,10 +128,19 @@ class LocalDbBuilder(
         adjust: Int = LocalDbFormat.ADJUST_NONE,
         onProgress: (Progress) -> Unit = {},
     ): BuildResult = withContext(Pools.local) {
-        val startedAt = System.currentTimeMillis()
-        val clock = MarketClock.now()
+        val startedAt = System.nanoTime()
+        val startRequests = requests
+        var fetchNs = 0L
+        var mergeNs = 0L
+        var writeNs = 0L
+        var sliced = false
         val settled = BarsFreshness.expectedSettledDay(clock)
         val targets = secids.mapNotNull { parseTarget(it) }.distinctBy { it.market to it.code }
+        val headerDays = hashMapOf<Pair<String, Int>, Int>()
+        val targetDate = LocalDbFormat.dateOf(settled.day)
+        val trading = hashMapOf<String, Boolean>()
+        fun usable(b: Bar) = b.validRawDay(targetDate) &&
+            (checked == null || trading.getOrPut(b.date) { MarketClock.isTradeDay(b.date) })
         if (targets.isEmpty()) {
             appendLog("== build skip ${stamp()} == 没有可用目标（港美/非 6 位数字代码不进程）")
             return@withContext BuildResult(0, 0, 0, 0, 0, db.usedBytes(), 0, emptyList(), false, 0)
@@ -127,6 +154,19 @@ class LocalDbBuilder(
         var writtenBars = 0
         var bytesAtStart = db.usedBytes()
         val failures = ArrayList<Failure>()
+        val exempt = ArrayList<String>()
+        val unknown = ArrayList<String>()
+        fun gap(id: String, lastDay: Int?) {
+            val evidence = gapEvidence(id, targetDate, lastDay)
+            if (evidence == null) {
+                unknown += id
+                appendLog("#gap $id target=$targetDate last=$lastDay 状态待核实")
+            } else {
+                exempt += id
+                appendLog("#exempt $id target=$targetDate last=$lastDay ${evidence.kind} " +
+                    "${evidence.fromDay}..${evidence.throughDay} ${evidence.source} fetchedAt=${evidence.fetchedAtMs}")
+            }
+        }
         // 最近 5 批的"只/毫秒"，用来外推 ETA。用滑动窗口而不是全程平均：
         // 前半程命中的票（跳过）会让全程平均严重低估剩余时间。
         val throughput = ArrayDeque<Double>()
@@ -137,7 +177,9 @@ class LocalDbBuilder(
         appendLog("== build start ${stamp()} == target=$total years=$years period=$period adjust=$adjust " +
             "batch=$batchSize rate=${ratePerSec}/s 定稿日=${LocalDbFormat.dateOf(settled.day)}(${settled.source}) 库=${db.dir?.absolutePath ?: "未启用"}")
 
+        val completed = hashSetOf<String>()
         for (batch in batching) {
+            if (stopAfter()) { sliced = true; break }
             if (cancelled) {
                 cancelledAt = done
 
@@ -148,31 +190,51 @@ class LocalDbBuilder(
                 break
             }
             val batchStart = System.nanoTime()
-            val items = ArrayList<LocalDb.BarItem>(batch.size)
+            val items = ArrayList<Pair<Int, LocalDb.BarItem>>(batch.size)
             val batchFailures = ArrayList<Failure>()
             var batchFetched = 0
 
+            data class Plan(val target: Target, val dataset: String, val builtThrough: Int,
+                val entry: LocalDbIndex.Entry?, val action: BarsFreshness.Action, val need: Int)
+            val plans = ArrayList<Plan>()
+            val processed = ArrayList<String>()
             for (t in batch) {
-                if (cancelled) {
-                    // 批内也早停（不再发新请求），但已拉到的会落盘：批边界的"原子"就是这一批
-                    if (cancelledAt < 0) cancelledAt = done
-                    break
-                }
+                ensureActive()
+                if (cancelled) break
                 val datasetId = datasetOf(t.market, period, LocalDbFormat.ADJUST_NONE)
-                val entry = db.entryOf(datasetId, t.code)
+                val indexed = db.entryOf(datasetId, t.code)
+                val builtThrough = if (period == 4 && indexed != null) {
+                    headerDays.getOrPut(datasetId to indexed.packNo) {
+                        db.rawHeader(datasetId, indexed.packNo)?.let {
+                            BarsFreshness.expectedSettledDay(MarketClock.at(it.builtAt * 1000L)).day
+                        } ?: -1
+                    }
+                } else settled.day
+                val entry = indexed?.takeIf { it.barCount > 0 && builtThrough >= 0 }
+                val depth = barsForYears(years)
+                val invalidTail = entry != null && entry.lastDay > minOf(settled.day, builtThrough)
+                val verified = checked != null && entry != null && !invalidTail &&
+                    "${t.secid}:${entry.crc}" in checked
+                // 轻档种子裁过盘中半根，243 根并非要整库重拉。明显短于所选档位才回补头部。
+                val tooShort = checked != null && entry != null && entry.barCount < depth - 5 && !verified
                 // 判据统一走 BarsGate（与 TDX 腿、东财腿同一套）；复权因子拿得到就优先用它。
                 // 为什么要 try：因子是"锦上添花"的判据，它挂了不该让整批建库失败。
                 val signal = rebaseSignal?.let { f ->
                     try {
                         f(secidOf(t))
                     } catch (t2: Throwable) {
+                        if (t2 is CancellationException) throw t2
                         if (RuntimeLog.enabled) RuntimeLog.warn("LOCALDB", "复权因子信号失败 ${secidOf(t)}：${t2.message}")
                         null
                     }
                 }
                 val decision = BarsGate.judge(
                     period = period,
-                    lastLocalDay = entry?.lastDay ?: -1,
+                    lastLocalDay = when {
+                        entry == null || tooShort -> -1
+                        invalidTail -> minOf(builtThrough, settled.day - 1)
+                        else -> entry.lastDay
+                    },
                     expectedSettledDay = settled.day,
                     adjust = LocalDbFormat.ADJUST_NONE,
                     clock = clock,
@@ -182,74 +244,99 @@ class LocalDbBuilder(
                     overlapMismatchPct = signal,
                 )
                 val verdict = decision
-                if (verdict.action == BarsFreshness.Action.UP_TO_DATE) {
+                if (verified || verdict.action == BarsFreshness.Action.UP_TO_DATE) {
+                    processed += t.secid
                     skipped++
                     done++
                     continue
                 }
                 val need = if (verdict.action == BarsFreshness.Action.FULL_RELOAD) {
-                    barsForYears(years).coerceAtMost(BarsFreshness.MAX_BARS_PER_REQUEST)
+                    // 800 是单页限制，不是总根数；盘中多要一根以便去掉未定稿尾巴。
+                    maxOf(depth + if (clock.isTradeDay && !settled.todayIncluded) 1 else 0,
+                        if (entry == null) 0 else settled.day - entry.lastDay + BarsFreshness.SLACK_BARS)
                 } else {
-                    verdict.fetchBars
+                    maxOf(verdict.fetchBars, settled.day - (entry?.lastDay ?: settled.day) + BarsFreshness.SLACK_BARS)
                 }
-                val t0 = System.nanoTime()
-
-                // 连续 [MAX_ATTEMPTS_PER_STOCK] 次失败才计入 failures 并跳过，原因带分类。
-                var fresh: List<Bar>? = null
-                var lastThrow: Throwable? = null
-                var attempts = 0
-                while (attempts < MAX_ATTEMPTS_PER_STOCK) {
-                    attempts++
-                    try {
-                        // 逐只限速（见 [paceTo]）：撞墙降速后这里自动变慢，不需要调用方再判断
-                        paceTo(System.nanoTime())
-                        // 一律要原始价（`adjust = 0`）：折算由读取方按因子表做
-                        val got = fetcher.fetch(secidOf(t), t.code, need, LocalDbFormat.ADJUST_NONE, period)
-                        fresh = got
-                        lastThrow = null
-                        recoverOnSuccess()
-                        break
-                    } catch (e: Throwable) {
-                        lastThrow = e
-                        val kind = classify(e)
-                        if (kind == KIND_NO_SUCH) break // 无此票重试也没用，立刻跳过
-                        // 只有"源侧可能因为太频而拒绝"的类别才触发退让：
-                        // 解析错（协议变了）跟速率无关，退让只会白等。
-                        if (kind == KIND_PERMISSION || kind == KIND_NETWORK || kind == KIND_OTHER) {
-                            throttleOnFailure(kind, e.message ?: e.javaClass.simpleName)
-                        }
-                        if (cancelled) break   // 退让可能已经判定"中止本轮"
-                        if (attempts < MAX_ATTEMPTS_PER_STOCK) delay(RETRY_DELAY_MS)
+                plans += Plan(t, datasetId, builtThrough, entry, verdict.action, need)
+            }
+            // 仅取数并行，原有单票源默认串行（不假设外部实现线程安全）。
+            val fetchStart = System.nanoTime()
+            val batchRequests = requests
+            val results = if (plans.isEmpty()) emptyList() else if (fetcher !is PagedBarFetcher) {
+                withContext(Dispatchers.IO) { plans.map { plan ->
+                    if (cancelled || stopAfter()) null else fetchStock(plan.target, plan.need, period)
+                } }
+            } else coroutineScope {
+                val slots = Semaphore(PARALLELISM)
+                plans.map { plan -> async(Dispatchers.IO) {
+                    slots.withPermit {
+                        if (cancelled || stopAfter()) null else fetchStock(plan.target, plan.need, period)
                     }
-                }
+                } }.awaitAll()
+            }
+            val mergeStart = System.nanoTime()
+            fetchNs += mergeStart - fetchStart
+            for ((index, plan) in plans.withIndex()) {
+                ensureActive()
+                val result = results[index] ?: continue
+                val (t, datasetId, builtThrough, entry, action) = plan
+                val attempts = result.attempts
+                processed += t.secid
                 try {
-                    if (fresh == null) throw lastThrow ?: IllegalStateException("取数失败（未知原因）")
-                    if (fresh.isEmpty()) {
-                        // 空结果也是失败：必须同时进 batchFailures（日志行）与 failures（结果汇总），
-                        // 曾经只加了前者，于是 build.log 的批行写 failed=1、结束行却写 failed=0。
-                        val f = Failure(secidOf(t), "服务器返回 0 根", verdict.action, KIND_OTHER, attempts)
+                    result.error?.let { throw it }
+                    val got = result.bars
+                    val fresh = if (period != 4) got else got.filter { usable(it) }
+                        .distinctBy { it.date }.sortedBy { it.date }
+                    // 只允许已解析的成功响应进入缺口判定；量为零或今日未定稿均不提供状态证据。
+                    val review = period == 4 && checked != null && (fresh.lastOrNull()?.date ?: "") < targetDate
+                    if (review) {
+                        require(got.all { row ->
+                            row.rawShape(clock.date) && !row.stale &&
+                                trading.getOrPut(row.date) { MarketClock.isTradeDay(row.date) }
+                        }) { "日线解析异常，不能确认缺口" }
+                    }
+                    if (fresh.isEmpty() && review) {
+                        if (entry != null) {
+                            require(entry.lastDay < settled.day && entry.lastDay <= builtThrough &&
+                                db.readBarsEx(datasetId, t.code)?.let { it.raw && it.adjust == 0 &&
+                                    it.bars.lastOrNull()?.let(::usable) == true } == true) { "本地历史异常或回补为空" }
+                        }
+                        gap(t.secid, entry?.lastDay)
+                    } else if (fresh.isEmpty()) {
+                        val f = Failure(t.secid, "服务器返回 0 根", action, KIND_OTHER, attempts)
                         batchFailures += f
                         failures += f
-                        lastError = "${secidOf(t)}: 服务器返回 0 根"
+                        lastError = "${t.secid}: 服务器返回 0 根"
                     } else {
-                        // 增量：本地已有就按日期合并（merge 顺带做复权口径自检）
-                        val local = if (entry != null) db.readBars(datasetId, t.code) ?: emptyList() else emptyList()
-                        val merged = BarsFreshness.merge(local, fresh, period)
-                        if (merged.rebase) {
-                            // 口径变了：用这次"整份"的数据覆盖（need 已经是满页），不做拼接
-                            items += LocalDb.BarItem(t.code, t.decimal, fresh.sortedBy { it.date })
-                            appendLog("REBASE ${secidOf(t)} overlap=${merged.overlap} maxShift=${"%.4f".format(merged.maxShift)} → 整份覆盖")
-                        } else {
-                            items += LocalDb.BarItem(t.code, t.decimal, merged.bars)
+                        val local = if (entry == null) emptyList() else requireNotNull(db.readBarsEx(datasetId, t.code)
+                            ?.takeIf { it.raw && it.adjust == 0 }?.bars) { "本地原始历史不可读，不覆盖" }
+                        // 老种子可能在 11:35 生成。仅保留当时已定稿的记录，尾根由新页重新给出。
+                        val base = if (period == 4) local.filter { usable(it) && LocalDbFormat.dayOf(it.date) <= builtThrough } else local
+                        if (period == 4 && base.isNotEmpty()) checkInterior(base, fresh)
+                        val merged = BarsFreshness.merge(base, fresh, period)
+                        // 不能拿一个增量小页覆盖整段历史，也不能把有断层的两段硬拼到一起。
+                        require(!merged.rebase || fresh.first().date <= base.first().date && fresh.last().date >= base.last().date &&
+                            (period != 4 || fresh.mapTo(hashSetOf()) { it.date }.let { dates -> base.all { it.date in dates } })) {
+                            "重叠价格冲突，保留原始历史"
                         }
-                        batchFetched++
-                        fetched++
+                        require(base.isEmpty() || merged.overlap > 0) { "历史未覆盖本地锚点" }
+                        val bars = if (merged.rebase) fresh else merged.bars
+                        if (review) require(bars.last().date < targetDate) { "回补页未到本地末日" }
+                        if (local.size != base.size || !sameStoredRows(base, bars, t.decimal)) {
+                            items += t.market to LocalDb.BarItem(t.code, t.decimal, bars)
+                        }
+                        if (review) {
+                            gap(t.secid, LocalDbFormat.dayOf(bars.last().date))
+                        } else {
+                            batchFetched++
+                            fetched++
+                        }
                     }
                 } catch (t2: Throwable) {
-                    // 失败必须留痕且能被列出（不许静默跳过）
+                    if (t2 is CancellationException) throw t2
                     val why = t2.message ?: t2.javaClass.simpleName
                     val kind = classify(t2)
-                    val f = Failure(secidOf(t), why, verdict.action, kind, attempts)
+                    val f = Failure(secidOf(t), why, action, kind, attempts)
                     batchFailures += f
                     failures += f
                     lastError = "${secidOf(t)}: [$kind] $why"
@@ -258,14 +345,19 @@ class LocalDbBuilder(
                     }
                 }
                 done++
-                pace(batchStart, batchFetched)
-                if (RuntimeLog.enabled && (System.nanoTime() - t0) > 800_000_000L) {
-                    RuntimeLog.warn("LOCALDB", "建库单只慢 ${secidOf(t)} ${(System.nanoTime() - t0) / 1_000_000}ms")
-                }
             }
+            completed.addAll(processed)
+            if (cancelled) cancelledAt = done
+            if (processed.size < batch.size && !cancelled) sliced = true
+            val writeStart = System.nanoTime()
+            mergeNs += writeStart - mergeStart
 
             // ---- 落盘：整包重写（已有票 + 本批新票）
+            ensureActive()
             val written = if (items.isNotEmpty()) writeMergedBatch(items, period, LocalDbFormat.ADJUST_NONE) else 0
+            val writeEnd = System.nanoTime()
+            writeNs += writeEnd - writeStart
+            if (written > 0) headerDays.clear()
             writtenBars += written
             val batchMs = (System.nanoTime() - batchStart) / 1_000_000
             if (batchFetched > 0) {
@@ -276,11 +368,15 @@ class LocalDbBuilder(
             val etaMs = eta(throughput, total - done)
             appendLog(
                 "#$batchNo codes=${batch.size} fetched=$batchFetched written=$written bars=$written " +
-                    "bytes=$bytes ms=$batchMs failed=${batchFailures.size}" +
+                    "bytes=$bytes ms=$batchMs failed=${batchFailures.size} requests=${requests - batchRequests} " +
+                    "fetchMs=${(mergeStart-fetchStart)/1_000_000} mergeMs=${(writeStart-mergeStart)/1_000_000} writeMs=${(writeEnd-writeStart)/1_000_000}" +
                     if (batchFailures.isEmpty()) "" else " [" + batchFailures.joinToString(" ") { "${it.secid}(${it.reason})" } + "]",
             )
-            onProgress(Progress(done, total, bytes, etaMs, lastError, skipped, fetched, failures.toList(), cancelledAt, rateNow))
+            val rateNow = fetched * 1e9 / (System.nanoTime() - startedAt).coerceAtLeast(1)
+            onProgress(Progress(done, total, bytes, etaMs, lastError, skipped, fetched, failures.toList(), cancelledAt, processed, rateNow,
+                exempt.toList(), unknown.toList()))
             batchNo++
+            if (sliced) break
         }
 
         val result = BuildResult(
@@ -292,18 +388,21 @@ class LocalDbBuilder(
             bytes = db.usedBytes(),
             bytesDelta = db.usedBytes() - bytesAtStart,
             failed = failures.toList(),
-            cancelled = cancelledAt >= 0,
-            elapsedMs = System.currentTimeMillis() - startedAt,
+            cancelled = cancelled || cancelledAt >= 0,
+            elapsedMs = (System.nanoTime() - startedAt) / 1_000_000,
+            requests = requests - startRequests, fetchMs = fetchNs / 1_000_000,
+            mergeMs = mergeNs / 1_000_000, writeMs = writeNs / 1_000_000,
             throttles = throttleCount,
             abortedReason = abortedReason,
-            // `done` 是"已经做过决定的票"计数（跳过/写入/失败都含），所以剩下的就是真正没碰过的。
-            // 中断时它可能停在批中间，这正是我们要的"从这一只接着来"。
-            remaining = if (cancelledAt < 0) emptyList() else targets.drop(done).map { secidOf(it) },
+            // 并发取消会留下非连续空洞，不允许 drop(done) 冒充待办。
+            remaining = targets.map { it.secid }.filterNot { it in completed },
+            exempt = exempt.toList(), unknown = unknown.toList(),
         )
         appendLog(
             "== build end ${stamp()} == total=${result.total} done=${result.done} skipped=${result.skipped} " +
                 "fetched=${result.fetched} bars=${result.barsWritten} bytesDelta=${result.bytesDelta} " +
-                "failed=${result.failed.size} cancelled=${result.cancelled} elapsed=${result.elapsedMs}ms",
+                "failed=${result.failed.size} exempt=${exempt.size} unknown=${unknown.size} cancelled=${result.cancelled} elapsed=${result.elapsedMs}ms " +
+                "requests=${result.requests} fetchMs=${result.fetchMs} mergeMs=${result.mergeMs} writeMs=${result.writeMs} actualRate=${result.actualRatePerSec}",
         )
         CapacityLedger.report("localdb", result.bytes)
         result
@@ -315,42 +414,19 @@ class LocalDbBuilder(
 
     // ---------------------------------------------------------------- 内部
 
-    /** 把"本批新票"和"该包里已有的票"拼起来整包重写。返回写入的根数。 */
-    private suspend fun writeMergedBatch(items: List<LocalDb.BarItem>, period: Int, adjust: Int): Int {
-        var written = 0
-        // 按市场分组（一个数据集只能有一个市场）
-        for ((market, group) in items.groupBy { marketOf(it.code, items) }) {
-            val datasetId = datasetOf(market, period, adjust)
-            val packNo = nextPackNo(datasetId)
-            val existing = db.itemsInPack(datasetId, packNo)
-            val byCode = LinkedHashMap<String, LocalDb.BarItem>()
-            for (it in existing) byCode[it.code] = it
-            for (it in group) byCode[it.code] = it
-            val all = byCode.values.toList()
-            // raw = true：包头打 FLAG_ADJ_RAW，与 TdxRepository 写回时的标记规则**完全一致**
-            if (db.writePack(datasetId, kindOf(period), market, packNo, adjust, all, raw = true)) {
-                written += all.sumOf { it.bars.size }
+    /** 写新包 → 原子切索引 → 仅清理已无引用的旧包。中途被杀，旧索引永远仍指向完整包。 */
+    private suspend fun writeMergedBatch(items: List<Pair<Int, LocalDb.BarItem>>, period: Int, adjust: Int): Int {
+        for ((market, group) in items.groupBy({ it.first }, { it.second })) {
+            val dataset = datasetOf(market, period, adjust)
+            for (part in group.chunked(100)) {
+                val old = part.mapNotNull { db.entryOf(dataset, it.code)?.packNo }.toSet()
+                val pack = db.freePack(dataset)
+                check(db.writePack(dataset, kindOf(period), market, pack, adjust, part, raw = true)) { "写入失败 $dataset" }
+                for (n in old) db.removeUnusedPack(dataset, n)
             }
         }
-        return written
+        return items.sumOf { it.second.bars.size }
     }
-
-    /** 下一个可写的包号：已有包里没满 [codesPerPack] 的优先填满，否则新开一个。 */
-    private fun nextPackNo(datasetId: String): Int {
-        var n = 0
-        while (true) {
-            val count = db.entriesInPack(datasetId, n).size
-            if (count < codesPerPack) return n
-            n++
-        }
-    }
-
-    private fun marketOf(code: String, items: List<LocalDb.BarItem>): Int = marketCache[code] ?: 1
-
-    private val marketCache = HashMap<String, Int>()
-
-    /** 每包最多多少只：100 只 × 1250 根 × 26B ≈ 3.2MB，符合"单文件别太大，又别碎"。 */
-    private val codesPerPack = 100
 
     private fun datasetOf(market: Int, period: Int, adjust: Int): String {
         val kind = when (period) {
@@ -376,52 +452,98 @@ class LocalDbBuilder(
 
     private fun barsForYears(years: Int): Int = (years * BARS_PER_YEAR).coerceAtLeast(1)
 
-    /**
-     * 限速：每秒最多 [ratePerSec] 只。
-     *
-     * 做法是"按本批已发数量反推应耗时间，不够就 sleep"，而不是计时器/信号量：
-     * 请求本身耗时不均（38~200ms），用应耗时间对齐能自动吸收抖动，也不会在慢的时候额外惩罚。
-     */
-    private suspend fun pace(batchStart: Long, fetchedInBatch: Int) {
-        if (ratePerSec <= 0) return
-        // 逐只对齐：原来按"本批已发数量 / 速度 × 1000"算，实际效果是**每批先瞬间发满 12 只，
-        // 然后一次性 sleep 1.5s** —— 批内瞬时就是 8~10 次连发，比标称 8/s 猛得多，
-        // 这正是"撞墙"的形态（对方按瞬时连接数判定，不看你一分钟平均）。
-        paceTo(System.nanoTime())
+    private data class Reply(val attempts: Int, val bars: List<Bar> = emptyList(), val error: Throwable? = null)
+
+    /** 按 pack 精度比较，金额以万元取整；不能因反复舍入把未更新票记成有写入进展。 */
+    private fun sameStoredRows(base: List<Bar>, bars: List<Bar>, decimal: Int): Boolean {
+        if (base.size != bars.size) return false
+        fun price(value: Double) = LocalDbFormat.priceRaw(value, decimal)
+        return base.indices.all { i ->
+            val a = base[i]
+            val b = bars[i]
+            a === b || a.date == b.date && price(a.open) == price(b.open) && price(a.close) == price(b.close) &&
+                price(a.high) == price(b.high) && price(a.low) == price(b.low) && a.volume.toInt() == b.volume.toInt() &&
+                LocalDbFormat.amountWan(a.amount) == LocalDbFormat.amountWan(b.amount)
+        }
     }
 
-    /**
-     * 把**下一只票**的发送时刻对齐到当前速率。每只票之间保证 [间隔]，不再按批补时间。
-     *
-     * 判据：`nextSendAtMs` 是单调时钟上的绝对时刻；调用方在真正发请求前调它。
-     * 速率 <= 0 表示"不限速"（只有探针会这么设）。
-     */
-    private suspend fun paceTo(nowNanos: Long) {
-        val r = rateNow
-        if (r <= 0) return
-        if (ratePerSec <= 0) return
-        val now = nowNanos / 1_000_000
-        val wait = nextSendAtMs - now
-        if (wait > 0) delay(wait)
-        val gap = (1000.0 / r).toLong().coerceAtLeast(1)
-        nextSendAtMs = maxOf(now + gap, nextSendAtMs + gap)
+    /** 同一根历史内部补点必须有相邻两个原价锚点且价格一致，缺日自身绝不插值。 */
+    private fun checkInterior(base: List<Bar>, fresh: List<Bar>) {
+        val dates = fresh.associateBy { it.date }
+        for (bar in fresh) {
+            if (bar.date <= base.first().date || bar.date >= base.last().date) continue
+            val pos = base.binarySearchBy(bar.date) { it.date }
+            if (pos >= 0) continue
+            val right = -pos - 1
+            require((right - 1..right).all { i ->
+                val anchor = base[i]
+                val value = dates[anchor.date] ?: return@all false
+                kotlin.math.abs(value.close - anchor.close) < 0.000001
+            }) { "缺少一致的历史双锚点" }
+        }
     }
 
-    /**
-     * 撞墙退让：**速率减半 + 立即停一阵**。
-     *
-     * 为什么"停一阵"而不是马上按新速率继续：限流桶里还有余额时，减半仍然会撞；
-     * 先静默 [THROTTLE_BACKOFF_MS]，再以一半速率恢复，才是对方能接受的节奏。
-     * 下限 [MIN_RATE_PER_SEC] 是"再慢就不如不建"的位置，低于它就直接中止（见 [abortedReason]）。
-     */
-    private suspend fun throttleOnFailure(kind: String, why: String) {
+    private suspend fun fetchStock(t: Target, need: Int, period: Int): Reply? {
+        val context = currentCoroutineContext()
+        val permit = { context.ensureActive(); awaitSend(context) }
+        for (attempt in 1..MAX_ATTEMPTS_PER_STOCK) {
+            context.ensureActive()
+            if (cancelled) return null
+            try {
+                val got = if (fetcher is PagedBarFetcher) {
+                    fetcher.fetchPages(t.secid, t.code, need, LocalDbFormat.ADJUST_NONE, period, permit)
+                } else {
+                    permit()
+                    fetcher.fetch(t.secid, t.code, need, LocalDbFormat.ADJUST_NONE, period)
+                }
+                context.ensureActive()
+                if (got.isNotEmpty()) synchronized(gate) { recoverOnSuccess() }
+                return Reply(attempt, got)
+            } catch (_: Stopped) {
+                return null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                context.ensureActive()
+                val kind = classify(e)
+                if (kind == KIND_PERMISSION || kind == KIND_NETWORK || kind == KIND_OTHER) synchronized(gate) {
+                    if (!cancelled) throttleOnFailure(kind, e.message ?: e.javaClass.simpleName)
+                }
+                if (cancelled || stopAfter() || kind == KIND_NO_SUCH || attempt == MAX_ATTEMPTS_PER_STOCK) return Reply(attempt, error = e)
+                delay(RETRY_DELAY_MS)
+            }
+        }
+        error("不可达")
+    }
+
+    /** TDX 为阻塞式 IO。在专属会话写帧前领取一次许可；不持闸睡眠，重读全局静默与取消。 */
+    private fun awaitSend(context: kotlin.coroutines.CoroutineContext) {
+        while (true) {
+            val wait = synchronized(gate) {
+                context.ensureActive()
+                if (cancelled || stopAfter()) throw Stopped()
+                val now = System.nanoTime()
+                val until = maxOf(gate.next ?: now, pauseUntil ?: now)
+                if (until <= now) {
+                    val gap = if (rateNow > 0) kotlin.math.ceil(1e9 / rateNow).toLong() else 0L
+                    gate.next = now + gap
+                    requests++
+                    return
+                }
+                until - now
+            }
+            Thread.sleep(((wait + 999_999L) / 1_000_000L).coerceIn(1L, 50L))
+        }
+    }
+
+    /** 锁内更新共享退避水位，所有在排队的会话都会看见。 */
+    private fun throttleOnFailure(kind: String, why: String) {
         consecThrottleFail++
         consecOkAfterThrottle = 0
         noteResult(ok = false)
         val failRate = recent.count { !it }.toDouble() / recent.size.coerceAtLeast(1)
         val r0 = rateNow
-        // 失败率驱动的退让。阈值取 0.4：低于它说明"偶尔抽风"，靠重试就能过；
-        // 高于它说明当前速率确实超过了对方的配额（或被短暂封了）。
+        // 失败率驱动；即使间歇成功也不能无限重置失败计数。
         if (failRate >= FAIL_RATE_BACKOFF && r0 > MIN_RATE_PER_SEC) {
             val r1 = (r0 * 0.7).coerceAtLeast(MIN_RATE_PER_SEC)
             rateNow = r1
@@ -433,7 +555,7 @@ class LocalDbBuilder(
             }
             appendLog("#throttle ${stamp()} kind=$kind rate ${"%.1f".format(r0)}→${"%.1f".format(r1)}/s " +
                 "failRate=${"%.0f".format(failRate * 100)}% 静默 ${backoff}ms why=$why")
-            delay(backoff)
+            pauseUntil = maxOf(pauseUntil ?: Long.MIN_VALUE, System.nanoTime() + backoff * 1_000_000L)
         } else if (failRate >= 1.0 && r0 <= MIN_RATE_PER_SEC) {
             // 已经最低速、窗口内全是失败 → 此刻这条腿不通，中止本轮（remaining 交给服务层排队）
             abortedReason = "源侧持续拒绝（$kind，连续 $consecThrottleFail 次）：$why"
@@ -441,7 +563,7 @@ class LocalDbBuilder(
             cancelled = true
         } else {
             // 偶发失败：轻停一下，不降速
-            delay(THROTTLE_BRIEF_PAUSE_MS / 2)
+            pauseUntil = maxOf(pauseUntil ?: Long.MIN_VALUE, System.nanoTime() + THROTTLE_BRIEF_PAUSE_MS * 500_000L)
         }
     }
 
@@ -461,7 +583,7 @@ class LocalDbBuilder(
         consecThrottleFail = 0
         consecOkAfterThrottle++
         noteResult(ok = true)
-        if (rateNow >= ratePerSec) {
+        if (rateNow >= ceiling) {
             // 已经回到标称速率：把"数成功次数"清掉，避免回满之后还继续往里加。
             consecOkAfterThrottle = 0
             return
@@ -473,7 +595,7 @@ class LocalDbBuilder(
         if (failRate > FAIL_RATE_RECOVER) return
         if (consecOkAfterThrottle < OK_BEFORE_SPEEDUP) return
         consecOkAfterThrottle = 0
-        val r1 = (rateNow * 1.25).coerceAtMost(ratePerSec)
+        val r1 = (rateNow * 1.25).coerceAtMost(ceiling)
         if (r1 > rateNow) {
             rateNow = r1
             appendLog("#recover ${stamp()} rate ${"%.1f".format(rateNow / 1.25)}→${"%.1f".format(r1)}/s failRate=${"%.0f".format(failRate * 100)}%")
@@ -514,7 +636,7 @@ class LocalDbBuilder(
         val market = secid.substring(0, i).toIntOrNull() ?: return null
         val code = secid.substring(i + 1)
         if (code.length != 6 || !code.all { it.isDigit() }) return null // 港美代码不进本地 K 线库
-        marketCache[code] = market
+        if (market !in 0..2) return null
         return Target(market, code, decimalOf(code))
     }
 
@@ -525,7 +647,15 @@ class LocalDbBuilder(
         suspend fun fetch(secid: String, code: String, need: Int, adjust: Int, period: Int): List<Bar>
     }
 
-    /** 进度快照。ETA 口径见 [eta]：按最近 5 批的"只/毫秒"均值外推，0 表示还估不出来。 */
+    /** 可并发的分页源：每页业务请求都必须在写帧前调用 beforeSend。 */
+    interface PagedBarFetcher : BarFetcher {
+        override suspend fun fetch(secid: String, code: String, need: Int, adjust: Int, period: Int) =
+            fetchPages(secid, code, need, adjust, period, null)
+        suspend fun fetchPages(secid: String, code: String, need: Int, adjust: Int, period: Int,
+            beforeSend: (() -> Unit)?): List<Bar>
+    }
+
+    /** 提交后的进度；processed 为本批已处理的准确清单，不以 done 推断前缀。 */
     data class Progress(
         val done: Int,
         val total: Int,
@@ -536,8 +666,11 @@ class LocalDbBuilder(
         val fetched: Int,
         val failures: List<Failure>,
         val cancelledAt: Int,
-
+        val processed: List<String> = emptyList(),
+        /** 本轮实际成功取数只数 / 累计耗时，含等待与落盘，不含跳过。 */
         val ratePerSec: Double = 0.0,
+        val exempt: List<String> = emptyList(),
+        val unknown: List<String> = emptyList(),
     ) {
         val percent: Int get() = if (total <= 0) 0 else (done * 100 / total)
     }
@@ -570,9 +703,20 @@ class LocalDbBuilder(
         val abortedReason: String? = null,
         /** 中止时还没跑的 secid（非空 ⇒ 调用方应当排队重试，而不是当成"建完了"）。 */
         val remaining: List<String> = emptyList(),
-    )
+        val requests: Int = 0,
+        /** 分阶段墙钟时间，fetchMs 含连接、等待、重试与解析。 */
+        val fetchMs: Long = 0,
+        val mergeMs: Long = 0,
+        val writeMs: Long = 0,
+        val exempt: List<String> = emptyList(),
+        val unknown: List<String> = emptyList(),
+    ) {
+        val actualRatePerSec: Double get() = if (elapsedMs > 0) fetched * 1000.0 / elapsedMs else 0.0
+    }
 
     companion object {
+        internal const val PARALLELISM = 3
+        private val sharedGate = Gate()
         /** 单只票最多试几次。2 次是"偶发抖动"与"真挂了"的分界：再多重试只会拖慢整批。 */
         const val MAX_ATTEMPTS_PER_STOCK = 2
 
@@ -592,7 +736,7 @@ class LocalDbBuilder(
                 // 顺序有讲究：先认"确定不是网络问题"的，再认网络，最后兜底
                 msg.contains("无法解析 secid") || msg.contains("未知证券") ||
                     msg.contains("不存在") || msg.contains("no such") -> KIND_NO_SUCH
-                msg.contains("403") || msg.contains("401") || msg.contains("权限") ||
+                msg.contains("403") || msg.contains("401") || msg.contains("429") || msg.contains("权限") ||
                     msg.contains("限流") || msg.contains("forbidden") -> KIND_PERMISSION
                 msg.contains("解析") || msg.contains("越界") || msg.contains("长度不足") ||
                     msg.contains("Protocol") || msg.contains("corrupt") -> KIND_PARSE

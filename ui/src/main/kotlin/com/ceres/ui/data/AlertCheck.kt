@@ -18,6 +18,14 @@ import com.ceres.ui.PriceAlert
  */
 object AlertCheck {
 
+    /** Android 宿主注入，只等待本地证据恢复，绝不等待网络。离线预览不需要装宿主。 */
+    @Volatile
+    var awaitStatusRestore: suspend () -> Unit = {}
+
+    /** 由已有行情轮询投递，实际批量请求和退让归宿主/数据层；不因状态变更而轮询。 */
+    @Volatile
+    var requestStatusRefresh: () -> Unit = {}
+
     /**
      * @param skipped 因为时间/数据原因没参与的条数（停牌、陈旧、无行情）
      * @param judged  真正比对过报价的条数（=0 表示这一轮什么都没判，不该写"上次检查"）
@@ -104,9 +112,10 @@ object AlertCheck {
         val notes = LinkedHashSet<String>()
         byMarket.forEach { (market, group) ->
             val clock = MarketClock.at(nowMs, market)
+            val secids = group.mapTo(HashSet()) { it.secid }
             val one = runOnce(
                 alerts = group,
-                quotes = quotes,
+                quotes = quotes.filter { it.secid in secids },
                 clock = clock,
                 sessionOpen = AlertEngine.isTradingSession(clock, market),
             )

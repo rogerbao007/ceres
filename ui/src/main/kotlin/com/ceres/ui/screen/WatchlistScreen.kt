@@ -436,8 +436,9 @@ fun WatchlistScreen(
         if (mode == MarketMode.FUT && filter == MarketFilter.GLOBAL) emptyList()
         else missingQuotes.filter { absentPasses(it.secid) }
     }
-    val watchRows = remember(shown, absentRows) {
-        shown.map<Quote, WatchRow> { WatchRow.Present(it) } + absentRows.map { WatchRow.Absent(it) }
+    val watchRows = remember(shown, absentRows, rawQuotes) {
+        val original = rawQuotes.associateBy { it.secid }
+        shown.map<Quote, WatchRow> { WatchRow.Present(it, original[it.secid] ?: it) } + absentRows.map { WatchRow.Absent(it) }
     }
     val batch = rememberPinned(scrollFrozen, RowBatch(watchRows, sparks, sparkStaleMap))
 
@@ -828,7 +829,9 @@ fun WatchlistScreen(
                                 enabled = DisplayPrefs.motionLevel != "REDUCED" && !scrollFrozen,
                             ),
                         ) { swipeMod ->
-                            Box(swipeMod) { MissingQuoteRow(row.missing) }
+                            Box(swipeMod.clickable(enabled = sid.isNotBlank()) {
+                                state.openSecurity(sid, row.missing.title)
+                            }) { MissingQuoteRow(row.missing) }
                         }
                         return@items
                     }
@@ -1013,6 +1016,7 @@ fun WatchlistScreen(
                             Box {
                                 QuoteRow(
                                     quote = q,
+                                    originalQuote = row.original,
                                     spark = batch.sparks[q.secid]?.values,
                                     sparkXs = batch.sparks[q.secid]?.xs,
                                     onClick = { state.openSecurity(q.secid, q.name, indexPairs(shown)) },
@@ -1463,7 +1467,7 @@ private fun IndexListRow(
 @Immutable
 private sealed interface WatchRow {
     val secid: String
-    data class Present(val quote: Quote) : WatchRow {
+    data class Present(val quote: Quote, val original: Quote = quote) : WatchRow {
         override val secid: String get() = quote.secid
     }
     data class Absent(val missing: MissingQuote) : WatchRow {
@@ -1664,7 +1668,8 @@ private fun SwipeToDeleteBox(
 
 @Composable
 internal fun MissingQuoteRow(missing: MissingQuote) {
-    val pal = Pal.current
+    val security = com.ceres.ui.component.observeSecurity(missing.secid, null)
+    val reference = security?.referencePrice(missing.secid, null)
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1685,7 +1690,7 @@ internal fun MissingQuoteRow(missing: MissingQuote) {
                 Text(
                     buildString {
                         if (hasRealName && code != null) append(code).append(" · ")
-                        append("取不到行情")
+                        append(security?.summary(null) ?: "取不到行情")
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
@@ -1696,15 +1701,17 @@ internal fun MissingQuoteRow(missing: MissingQuote) {
         }
         // 价格位：与 QuoteRow 的 88dp 同宽，显示 `—`（不印 0.00，那会被读成平盘/跌停）
 
-        Box(Modifier.width(88.dp), contentAlignment = Alignment.CenterEnd) {
+        Column(Modifier.width(88.dp), horizontalAlignment = Alignment.End) {
             Text(
-                "—",
+                reference?.let { com.ceres.ui.component.formatPrice(it) } ?: "—",
                 style = MaterialTheme.typography.titleMedium,
                 // 占位破折号也是文字：`pal.axis` 浅色 3.22:1 不达 AA（r5d-03）
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.End,
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (reference != null) Text("参考·非实时", style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

@@ -161,7 +161,7 @@ internal fun classifyProblem(raw: String?, what: String = "数据"): Problem {
         hits(emptyHints) -> Problem(
             ProblemKind.EMPTY,
             "${what}确实为空",
-            "请求成功了但没有内容（停牌、新上市未满一个周期、或该榜单当日为空）",
+            "请求成功，本次没有返回内容",
             wait,
             msg,
         )
@@ -263,7 +263,7 @@ internal fun emptyTitle(what: String): String = "${what}确实为空"
 
 /** 空态的一句话说明：为什么没有 + 能做什么。 */
 internal fun emptyHint(what: String, why: String? = null): String =
-    why ?: "请求成功了但没有内容（停牌、新上市未满一个周期，或该榜单当日为空）"
+    why ?: "请求成功，本次没有返回内容"
 
 
 

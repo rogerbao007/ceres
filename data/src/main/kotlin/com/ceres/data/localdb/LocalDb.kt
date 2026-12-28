@@ -35,7 +35,10 @@ class LocalDb(
         }
     }
 
-    /** 数据集 id → 已加载的索引。索引很小（63KB/市场），常驻即可。 */
+    // 同一目录可同时有浏览仓库、建库、统计等多个实例。每次提交同步失效旧索引，
+    // 读包与提交互斥，避免旧 offset 命中新包后把好文件误隔离。
+    internal val access = dbAccess(root)
+    private var generation = -1L
     private val indexes = HashMap<String, LocalDbIndex>()
 
     /** 已经验证过包头的 pack（相对路径 → true），避免每次读都重读 28 字节头。 */
@@ -121,7 +124,11 @@ class LocalDb(
      * 返回 **null** 的三种情况：① 库里本来没有这只票；② 索引/包头/记录 crc 任一不过（文件已挪进 quarantine）；
      * ③ 库未启用。调用方一律"当作没有，回去发网络请求"——本地库**永远不该是页面崩掉的原因**。
      */
-    fun readBars(datasetId: String, code: String): List<Bar>? {
+    fun readBars(datasetId: String, code: String): List<Bar>? = synchronized(access) {
+        readBarsLocked(datasetId, code)
+    }
+
+    private fun readBarsLocked(datasetId: String, code: String): List<Bar>? {
         val t0 = System.nanoTime()
         try {
             val idx = indexOf(datasetId) ?: return null
@@ -184,7 +191,11 @@ class LocalDb(
     }
 
     /** 带原因的读取（新代码用这个；[readBars]/[readBarsEx] 保持旧语义不动）。 */
-    fun readBarsOutcome(datasetId: String, code: String): BarsRead {
+    fun readBarsOutcome(datasetId: String, code: String): BarsRead = synchronized(access) {
+        readOutcomeLocked(datasetId, code)
+    }
+
+    private fun readOutcomeLocked(datasetId: String, code: String): BarsRead {
         val t0 = System.nanoTime()
         try {
             val idx = indexOf(datasetId) ?: return BarsRead.NoDataset(datasetId)
@@ -239,6 +250,12 @@ class LocalDb(
      * `entriesInPack()` 是按包查，都不适合"我要这个数据集的全部代码"。
      */
     fun codesIn(datasetId: String): List<String> = indexOf(datasetId)?.entries?.keys?.toList() ?: emptyList()
+
+    /** 一趟扫索引，不为每个候选包号重复过滤、排序整张表。调用方持 writer。 */
+    internal fun freePack(datasetId: String): Int {
+        val used = indexOf(datasetId)?.entries?.values?.mapTo(hashSetOf()) { it.packNo }.orEmpty()
+        return (0..Short.MAX_VALUE.toInt()).first { it !in used }
+    }
 
     /** 某个包里的全部条目（续传时"重写整包"要知道包里已经有哪些票）。 */
     fun entriesInPack(datasetId: String, packNo: Int): List<LocalDbIndex.Entry> =
@@ -366,14 +383,23 @@ class LocalDb(
         System.arraycopy(header.array(), 0, fileBytes, 0, LocalDbFormat.HEADER_BYTES)
         System.arraycopy(payloadBytes, 0, fileBytes, LocalDbFormat.HEADER_BYTES, payloadBytes.size)
         val pack = packFile(datasetId, packNo) ?: return@withContext false
-        LocalDbIndex.atomicWrite(pack, fileBytes)
-        verifiedPacks += packKey(datasetId, packNo)
-
-        // 3) 索引：替换本 packNo 的条目后整份重写（pack 先于 index，断电最坏是索引陈旧 → 读时 crc 拦住）
-        val idx = indexOf(datasetId) ?: LocalDbIndex(datasetId, kind, market).also { indexes[datasetId] = it }
-        idx.entries.entries.removeAll { it.value.packNo == packNo }
-        for (e in entries) idx.put(e)
-        idx.writeTo(File(dsDir, "index.bin"), builtAt)
+        synchronized(access) {
+            val old = indexOf(datasetId)
+            val idx = LocalDbIndex(datasetId, old?.kind ?: kind, market)
+            old?.entries?.values?.filter { it.packNo != packNo }?.forEach(idx::put)
+            for (e in entries) idx.put(e)
+            try {
+                LocalDbIndex.atomicWrite(pack, fileBytes)
+                idx.writeTo(File(dsDir, "index.bin"), builtAt)
+            } finally {
+                access.generation++
+            }
+            // 提交后的索引为不可变快照，其他读者仍可安全遍历旧条目。
+            indexes.clear()
+            verifiedPacks.clear()
+            generation = access.generation
+            indexes[datasetId] = idx
+        }
 
         // 4) 用量报给账本（账本归 perf，这里只上报，不做决策）
         CapacityLedger.report("localdb", usedBytes())
@@ -439,7 +465,9 @@ class LocalDb(
     }
 
 
-    fun clearAll(): Long {
+    fun clearAll(): Long = synchronized(access) { clearLocked() }
+
+    private fun clearLocked(): Long {
         val d = dir ?: return 0L
         val before = usedBytes()
         val quota = readMetaQuota() ?: DEFAULT_QUOTA_BYTES
@@ -460,6 +488,8 @@ class LocalDb(
             .onFailure { RuntimeLog.warn(SUB, "清空 float 失败：${it.message}") }
         // 索引缓存必须跟着失效：否则同一进程里再 readBars() 会拿内存里那份旧索引去查已删的包
         indexes.clear()
+        File(d, "maintenance").deleteRecursively()
+        access.generation++
         writeMeta(quota)
         val after = usedBytes()
         CapacityLedger.report("localdb", after)
@@ -541,7 +571,26 @@ class LocalDb(
         }
     }
 
-    private fun indexOf(datasetId: String): LocalDbIndex? {
+    internal fun rawHeader(dataset: String, packNo: Int): LocalDbFormat.Header? = synchronized(access) {
+        val file = packFile(dataset, packNo) ?: return null
+        runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val bytes = ByteArray(LocalDbFormat.HEADER_BYTES)
+                raf.readFully(bytes)
+                LocalDbFormat.readHeader(ByteBuffer.wrap(bytes), raf.length()).takeIf {
+                    it.adjust == 0 && it.flags and LocalDbFormat.FLAG_ADJ_RAW != 0 &&
+                        dataset == "bars-day-${it.market}-raw"
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun indexOf(datasetId: String): LocalDbIndex? = synchronized(access) {
+        if (generation != access.generation) {
+            indexes.clear()
+            verifiedPacks.clear()
+            generation = access.generation
+        }
         indexes[datasetId]?.let { return it }
         val dsDir = datasetDir(datasetId) ?: return null
         val idx = LocalDbIndex.load(File(dsDir, "index.bin"), datasetId) ?: return null
@@ -549,9 +598,15 @@ class LocalDb(
         return idx
     }
 
+    internal fun removeUnusedPack(dataset: String, pack: Int) = synchronized(access) {
+        if (indexOf(dataset)?.entries?.values?.none { it.packNo == pack } == true) {
+            packFile(dataset, pack)?.delete()
+        }
+    }
+
     private fun packFile(datasetId: String, packNo: Int): File? {
         val dsDir = datasetDir(datasetId) ?: return null
-        return File(dsDir, "%04d.pack".format(packNo))
+        return File(dsDir, "%04d.pack".format(java.util.Locale.ROOT, packNo))
     }
 
     private fun packKey(datasetId: String, packNo: Int) = "$datasetId#$packNo"

@@ -675,7 +675,7 @@ private fun emptyReason(what: String, secid: String): String = when (marketTag(s
     "期" -> "该合约没有${what}数据"
     "指" -> "该指数不提供${what}数据"
     "债" -> "该转债的${what}数据缺失（成交稀疏，源常常不给）"
-    else -> "可能是停牌、退市，或新上市未满一个周期"
+    else -> "本次未取到${what}数据，可稍后重试"
 }
 
 

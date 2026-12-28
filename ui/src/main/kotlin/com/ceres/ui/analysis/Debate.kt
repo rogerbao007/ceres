@@ -288,7 +288,7 @@ fun traderFrom(ctx: AnalysisContext, plan: ResearchPlan): TradeProposal {
     if (price == null) {
         return TradeProposal(
             action = TradeAction.HOLD,
-            reasoning = "没有可用现价（停牌或行情缺失），无法给出可执行的价位，按观望处理。",
+            reasoning = "没有可用现价，无法给出可执行的价位，按观望处理。",
             positionSizing = sizing,
             atr = atrValue,
         )
@@ -443,8 +443,16 @@ fun riskReview(ctx: AnalysisContext, plan: ResearchPlan, trade: TradeProposal): 
     if (finEmpty && pe != null && pe >= VETO_NAKED_PE) {
         vetoes += "财报全缺 + PE ${fmt(pe)} 倍（≥${fmt(VETO_NAKED_PE)}）：没有任何基本面锚，价格只剩情绪定价"
     }
-    if (q?.suspended == true) {
-        vetoes += "当前停牌：任何价位都不可执行，等复牌再评估"
+    val day = com.ceres.data.clock.MarketClock.todayKey()
+    val status = com.ceres.data.status.SecurityStatusStore.lookup(ctx.secid, day)
+    if (status?.blocksTrading == true) {
+        vetoes += "${status.label}：当前不可交易，待状态变化后再评估（$day · ${status.source}）"
+    } else if (q?.suspended == true || (status?.kind == com.ceres.data.status.SecurityKind.RESUMED &&
+            (q == null || !com.ceres.data.status.isResumedQuote(q, day)))) {
+        vetoes += "缺少有效成交报价，暂不执行，待行情更新后再评估"
+    }
+    com.ceres.data.status.SecurityStatusStore.lookupRisk(ctx.secid, day)?.let {
+        points += "${it.label}：${it.reason}（${it.source}）"
     }
 
     // ── 激进视角：机会成本 + 突破加速 ──────────────────────────────────────────

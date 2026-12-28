@@ -2,6 +2,10 @@ package com.ceres.ui
 
 import com.ceres.data.Quote
 import com.ceres.data.clock.MarketClock
+import com.ceres.data.status.SecurityKind
+import com.ceres.data.status.SecurityStatus
+import com.ceres.data.status.SecurityStatusStore
+import com.ceres.data.status.isResumedQuote
 import com.ceres.data.units.Units
 import com.ceres.ui.data.WatchlistKvStore
 import com.ceres.ui.data.WatchlistStorage
@@ -272,6 +276,15 @@ object AlertEngine {
         enum class NoteKind { NONE, SESSION, STALE }
     }
 
+    /** 旧 suspended 位只说明报价不宜比较，并不证明停牌。复牌也不能重用停牌前的旧价。 */
+    internal fun blockedReason(q: Quote?, status: SecurityStatus?, day: String): String? = when {
+        status?.blocksTrading == true -> status.label
+        status?.kind == SecurityKind.RESUMED && (q == null || !isResumedQuote(q, day)) -> "等待复牌后成交确认"
+        q == null -> null
+        q.suspended || !q.price.isFinite() || q.price <= 0.0 -> "无有效报价"
+        else -> null
+    }
+
     fun evaluateEx(
         alerts: List<PriceAlert>,
         quotes: List<Quote>,
@@ -304,8 +317,11 @@ object AlertEngine {
         val fresh = ArrayList<Quote>(quotes.size)
         var skipped = 0
         quotes.forEach { q -> if (q.stale) skipped++ else fresh += q }
-        // 新鲜但不可交易（停牌/无报价）的票：既不参与比较，也不能算进「参与判定」的只数。
-        val tradeless = fresh.count { it.suspended || it.price <= 0.0 }
+        // 同一份过滤结果用于计数与触发。以判定日查证，不以旧行情日期反推当日可交易。
+        val comparable = fresh.filter { q ->
+            blockedReason(q, SecurityStatusStore.lookup(q.secid, clock.date), clock.date) == null
+        }
+        val tradeless = fresh.size - comparable.size
         val note = when {
             fresh.isEmpty() -> "数据源降级中，本轮未判定"
             skipped > 0 -> "数据源降级中，$skipped 只标的的报价是缓存快照，本轮跳过它们"
@@ -323,14 +339,13 @@ object AlertEngine {
             )
         }
 
-        val bySecid = fresh.associateBy { it.secid }
+        val bySecid = comparable.associateBy { it.secid }
         val out = ArrayList<AlertFiring>(2)
         var noBase = 0
         alerts.forEach { a ->
             if (!a.enabled || a.fired || a.expiredAt(nowMs)) return@forEach
             if (a.sessionOnly && !sessionOpen) return@forEach
             val q = bySecid[a.secid] ?: return@forEach
-            if (q.suspended || q.price <= 0.0) return@forEach
             if (!hasBaseFor(a.kind, q)) {
                 noBase++
                 return@forEach

@@ -55,7 +55,7 @@ interface LocalDbHost {
      */
     fun start(years: Int = DisplayPrefs.localDbYears)
 
-    /** 请求取消：当前批次跑完并落盘后停（数据侧语义），UI 立刻回到「开始建立」。 */
+    /** 请求取消并停用自动维护；收尾期间不允许重新开始。 */
     fun cancel()
 
 
@@ -127,8 +127,16 @@ class LocalDbSession {
         internal set
 
     /** 现状（索引真数）。 */
-    var stats by mutableStateOf(LocalDbStats())
+    var stats by mutableStateOf(LocalDbStats(reason = "正在读取索引…"))
         internal set
+
+    var clearing by mutableStateOf(false)
+        internal set
+    var autoEnabled by mutableStateOf(true)
+        internal set
+    var autoError by mutableStateOf<String?>(null)
+        internal set
+    val busy: Boolean get() = running || stats.maintaining || cancelRequested || clearing
 
     /** 这一轮开跑前的失败原因（比如代码表拉不到）。 */
     var startError by mutableStateOf<String?>(null)
@@ -146,7 +154,7 @@ class LocalDbSession {
     var ignoredClicks by mutableStateOf(0)
         internal set
 
-
+    /** 已请求取消，等待数据侧收尾。 */
     var cancelRequested by mutableStateOf(false)
         internal set
 
@@ -155,7 +163,7 @@ class LocalDbSession {
         internal set
 
     val failures: List<LocalDbBuilder.Failure>
-        get() = progress?.failures ?: result?.failed ?: emptyList()
+        get() = result?.failed ?: progress?.failures ?: emptyList()
 }
 
 /** 全局唯一入口。宿主（`app/`）可以替换成带 `filesDir` 的实现。 */
@@ -215,20 +223,41 @@ private fun defaultRoot(): File? = try {
  *
  * 参数（超时 3s、限速 8 只/s、100 只/批）一处定义在数据层，探针与真机共用同一份。
  */
-class HeadlessLocalDbHost(root: File?) : LocalDbHost {
+class HeadlessLocalDbHost(
+    root: File?,
+    private val onAutoChange: (Boolean) -> Unit = {},
+    autoEnabled: () -> Boolean = { true },
+) : LocalDbHost {
 
     private val service = LocalDbService.fromContextFilesDir(root)
 
-    override val session = LocalDbSession()
+    override val session = LocalDbSession().also { it.autoEnabled = autoEnabled() }
+
+    /** 先持久化再操作。保存失败时尤其不能先删库，否则下次启动会自动重建。 */
+    private fun setAuto(enabled: Boolean): Boolean = try {
+        onAutoChange(enabled)
+        session.autoEnabled = enabled
+        session.autoError = null
+        true
+    } catch (e: Exception) {
+        session.autoError = e.message ?: "自动维护开关保存失败"
+        false
+    }
 
     override fun barsFor(secids: List<String>): Map<String, com.ceres.data.localdb.LocalDb.ReadResult> =
         service.barsFor(secids)
 
     override fun unavailableReason(): String? = service.unavailableReason()
 
+    @Synchronized
     override fun refreshStats(): LocalDbStats {
-        val s = service.stats()
+        val s = try {
+            service.stats()
+        } catch (e: Exception) {
+            LocalDbStats(reason = "读取本地库失败：${e.message ?: e.javaClass.simpleName}")
+        }
         session.stats = s
+        if (!s.maintaining && !session.running && !service.isRunning()) session.cancelRequested = false
         return s
     }
 
@@ -237,11 +266,12 @@ class HeadlessLocalDbHost(root: File?) : LocalDbHost {
         session.attempt += 1
         session.lastAttemptAtMs = System.currentTimeMillis()
         val bad = service.unavailableReason()
-        when (startDecision(session.running, bad)) {
+        when (startDecision(session.busy || service.isRunning(), bad)) {
             StartDecision.ALREADY_RUNNING -> {
                 // 运行中不重开批次，但把"这次点击被忽略"写下来：设置页能显示它，
                 // 不会出现"点了没反应"（attempt 已在上面 +1）。
                 session.ignoredClicks += 1
+                clearScope.launch { refreshStats() }
                 return
             }
             StartDecision.UNAVAILABLE -> {
@@ -251,6 +281,7 @@ class HeadlessLocalDbHost(root: File?) : LocalDbHost {
             }
             StartDecision.START -> Unit
         }
+        if (!setAuto(true)) return
         session.running = true
         session.cancelRequested = false
         session.startError = null
@@ -269,41 +300,51 @@ class HeadlessLocalDbHost(root: File?) : LocalDbHost {
             service.lastError?.let { session.startError = it }
             session.cancelRequested = false
             session.finishedAtMs = System.currentTimeMillis()
-            session.running = false
-            refreshStats()
+            clearScope.launch {
+                try { refreshStats() } finally { session.running = false }
+            }
         }
     }
 
     // 清空本地库：数据层是 suspend（要等批次边界），这里挂在自己的 scope 上，
 
     private val clearScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var clearing by mutableStateOf(false)
 
     override val canClearDatabase: Boolean get() = true
 
     override fun clearDatabase(onResult: (ClearOutcome) -> Unit) {
-        if (clearing) {
+        if (session.clearing) {
             onResult(ClearOutcome(ok = false, freedBytes = 0L, message = "正在清空，请稍候"))
             return
         }
-        clearing = true
+        if (!setAuto(false)) {
+            onResult(ClearOutcome(false, 0L, session.autoError ?: "未能暂停自动维护"))
+            return
+        }
+        session.clearing = true
         clearScope.launch {
             val outcome = when (val r = service.clear()) {
-                is Result.Ok -> ClearOutcome(ok = true, freedBytes = r.value, message = "已清空")
+                is Result.Ok -> {
+                    session.result = null
+                    session.progress = null
+                    session.startError = null
+                    session.finishedAtMs = 0L
+                    session.planned = 0
+                    ClearOutcome(ok = true, freedBytes = r.value, message = "已清空")
+                }
                 is Result.Err -> ClearOutcome(ok = false, freedBytes = 0L, message = r.message)
             }
-            clearing = false
             refreshStats()
+            session.clearing = false
             onResult(outcome)
         }
     }
 
     override fun cancel() {
+        if (!setAuto(false)) return
         session.cancelRequested = true
         service.cancel()
-        // 立刻回到「开始建立」：数据侧语义是"当前批次跑完并落盘再停"，
-
-        session.running = false
+        clearScope.launch { refreshStats() }
     }
 }
 
@@ -323,7 +364,10 @@ class DemoLocalDbHost(private val stage: String) : LocalDbHost {
         // 样张要自洽：真机清空后会 `refreshStats()`（占用归零、`lastDay` 变空），
         // 预览里不跟着改就会出现「提示已清空，可概览还写着 26.3 MB」这种自打脸画面。
         val freed = session.stats.bytes
-        session.stats = session.stats.copy(codes = 0, bytes = 0L, lastDay = null, builtAtMs = null)
+        session.stats = LocalDbStats(reason = "尚未建立")
+        session.autoEnabled = false
+        session.running = false
+        session.progress = null
         session.result = null
         onResult(ClearOutcome(ok = true, freedBytes = freed, message = "已清空（预览构造，未真的删）"))
     }
@@ -333,10 +377,12 @@ class DemoLocalDbHost(private val stage: String) : LocalDbHost {
         startedYears = 1
         planned = 5620
         stats = LocalDbStats(
-            dataset = "bars-day-1",
+            dataset = "bars-day-all-raw",
             codes = 4126,
             bytes = 26_342_912L,
-            lastDay = "2026-11-21",
+            lastDay = "2026-12-16",
+            targetDay = "2026-12-16", universe = planned, current = 2246,
+            exempt = 0, failed = 2, unknown = 0,
         )
     }
 
@@ -354,39 +400,50 @@ class DemoLocalDbHost(private val stage: String) : LocalDbHost {
             LocalDbBuilder.Failure("0.300750", "服务器返回空数据", BarsFreshness.Action.FULL_RELOAD),
         )
         when (stage) {
+            "idle" -> session.stats = LocalDbStats(reason = "尚未建立")
+            "paused" -> session.autoEnabled = false
+            "maintaining" -> session.stats = session.stats.copy(
+                maintaining = true, maintenanceNote = "正在补齐日线 · 已处理 2248/5620 只",
+            )
+            "error" -> session.stats = session.stats.copy(maintenanceNote = "代码表拉取失败：连接超时")
             "running" -> {
                 session.running = true
                 session.progress = LocalDbBuilder.Progress(
                     done = 2248,
                     total = 5620,
-                    bytes = 14_286_848L,
+                    bytes = session.stats.bytes,
                     etaMs = 7 * 60_000L,
-                    lastError = null,
+                    lastError = failures.last().reason,
                     skipped = 1980,
-                    fetched = 268,
+                    fetched = 266,
                     failures = failures,
-                    cancelledAt = 0,
+                    cancelledAt = -1,
+                    ratePerSec = 7.2,
                 )
             }
             "done" -> {
                 session.result = LocalDbBuilder.BuildResult(
                     total = 5620,
                     done = 5620,
-                    skipped = 5332,
-                    fetched = 288,
-                    barsWritten = 1_412_640,
+                    skipped = 5330,
+                    fetched = 286,
+                    barsWritten = 69_784,
                     bytes = 36_700_160L,
-                    bytesDelta = 36_700_160L,
+                    bytesDelta = 1_824_000L,
                     failed = failures,
+                    exempt = listOf("预览豁免"),
+                    unknown = listOf("预览待核实"),
                     cancelled = false,
                     elapsedMs = 11 * 60_000L + 24_000L,
                 )
-                session.finishedAtMs = System.currentTimeMillis()
+                session.finishedAtMs = 1_797_408_000_000L
                 session.stats = LocalDbStats(
-                    dataset = "bars-day-1",
+                    dataset = "bars-day-all-raw",
                     codes = 5620,
                     bytes = 36_700_160L,
-                    lastDay = "2026-11-21",
+                    lastDay = "2026-12-16",
+                    targetDay = "2026-12-16", universe = 5620, current = 5616,
+                    exempt = 1, failed = 2, unknown = 1,
                 )
             }
         }

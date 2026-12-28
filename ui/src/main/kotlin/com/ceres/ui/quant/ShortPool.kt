@@ -105,8 +105,7 @@ data class ShortSignal(
 /**
  * 跑一遍观察池。
  *
- * @param quotes 已经拿到的行情（价格/涨跌幅/停牌位）；停牌或价格 ≤0 的票直接 `INVALID`，
- *   不参与判定（`Quote.suspended` 为 true 时数据层已明确它不是"活着"的价）。
+ * @param quotes 已经拿到的行情；交易状态阻断或报价不可用的票直接 `INVALID`。
  * @param flows 按 secid 索引的资金快照；缺 key 等同于"六项全空"。
  * @param intraday 按 secid 索引的盘中补充项。
  * @param announce 按 secid 索引的公告风险标签（`avoid` / `unknown` / `watch_risk`）。
@@ -183,8 +182,8 @@ private fun evaluateOne(
     )
 
     // ① 一票否决：停牌/无价 → 公告硬风险 → 超大单为负
-    if (q.suspended || q.price <= 0.0) {
-        reasons += "停牌或该股无有效价格，不参与判定"
+    if (!com.ceres.data.screen.LocalScreen.accepts(q)) {
+        reasons += "交易状态受限或报价不可用，不参与判定"
         return result(PoolPhase.INVALID)
     }
     if (ShortRules.announceVeto(announceTag)) {

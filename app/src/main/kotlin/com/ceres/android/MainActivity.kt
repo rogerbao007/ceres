@@ -312,6 +312,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
 
         applyNetPreferences()
+        (application as? CeresApp)?.requestSecurityStatus()
 
         // 否则那行状态会一直停在离开前的样子。回调未注册时是空操作。
         com.ceres.ui.data.AlertNotify.notifyPermissionChanged()

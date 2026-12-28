@@ -63,14 +63,16 @@ object QuantSaved {
 
 
     // 2.7.15 落盘的「全 14 预设并集」成品（长线 800+ 只）必须失效，否则升级后照旧恢复出来。
-    const val LOGIC_REV = 3
+    // 4：旧成品未经交易状态过滤，连同命中计数、评分和标签一起失效。
+    const val LOGIC_REV = 4
 
 
     fun slotOf(mode: QuantMode): String = "result-" + mode.name.lowercase() + ".tsv"
 
     fun keyOf(mode: QuantMode, presetSel: Set<String>, draft: FilterDraft): String =
         com.ceres.ui.theme.DisplayPrefs.marketMode + "|" + mode.name + "|" +
-            presetSel.sorted().joinToString(",") + "|" + draft.toString() + "|rev" + LOGIC_REV
+            presetSel.sorted().joinToString(",") + "|" + draft.toString() + "|rev" + LOGIC_REV +
+            "|" + com.ceres.data.screen.LocalScreen.statusKey()
 
     private fun enc(s: String?): String = (s ?: "").replace("\\", "\\\\").replace("\t", "\\t")
         .replace("\n", "\\n").replace("\r", "\\r")

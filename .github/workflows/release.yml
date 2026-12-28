@@ -14,6 +14,11 @@ on:
         type: string
 
 permissions: {}
+# Private release seed-20261216-5223 / seed.zip. Pin reviewed bytes in code,
+# never in event inputs or a checksum downloaded alongside the archive.
+env:
+  SEED_ID: '20261216-5223'
+  SEED_SHA256: '75e2f32007dd5d390f4e02295a4f5e82b835119fa5a7bac60f2ca4dac1c95a0f'
 concurrency:
   group: release-apk-${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
   cancel-in-progress: false
@@ -70,6 +75,9 @@ jobs:
           set -euo pipefail
           preview=true
           asset="Ceres-$TAG-preview.apk"
+          if [[ $TAG == v0.0.5 && $HAS_STORE != true ]]; then
+            echo '::error::Official signing required for v0.0.5'; exit 1
+          fi
           if [[ $HAS_STORE == true ]]; then
             preview=false
             asset="Ceres-$TAG.apk"
@@ -87,9 +95,37 @@ jobs:
           esac
           printf 'preview=%s\nasset=%s\nneeded=%s\n' "$preview" "$asset" "$needed" >> "$GITHUB_OUTPUT"
 
-  build:
+  seed:
     needs: check
     if: needs.check.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Download pinned seed from this private repository without checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ $(gh api "repos/$GH_REPO" --jq .private) == true ]]
+          gh release download "seed-$SEED_ID" --pattern 'seed.zip'
+          printf '%s  seed.zip\n' "$SEED_SHA256" | sha256sum --check --strict
+          unzip -tq seed.zip
+      - id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: seed-${{ github.run_attempt }}
+          path: seed.zip
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+
+  build:
+    needs: [check, seed]
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -101,6 +137,29 @@ jobs:
         with:
           ref: ${{ needs.check.outputs.commit }}
           persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.seed.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/seed
+      - name: Install verified seed in runner checkout only
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/seed"
+          printf '%s  seed.zip\n' "$SEED_SHA256" | sha256sum --check --strict
+          dest="$GITHUB_WORKSPACE/app/src/main/assets/seeddb"
+          mkdir -p "$dest"
+          [[ $(realpath "$dest") == "$dest" ]]
+          python3 -I - "$dest" <<'PY'
+          import os, sys
+          from pathlib import Path
+          dest = Path(sys.argv[1])
+          with (dest / 'seed.zip').open('xb') as out:
+              out.write(Path('seed.zip').read_bytes())
+          for name, key in [('seed-id.txt', 'SEED_ID'), ('seed.sha256', 'SEED_SHA256')]:
+              with (dest / name).open('xb') as out:
+                  out.write((os.environ[key] + '\n').encode('ascii'))
+          PY
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
@@ -166,6 +225,24 @@ jobs:
           "$tools/aapt2" dump badging app-release-unsigned.apk > "$RUNNER_TEMP/badging"
           grep -Fq "package: name='$package' versionCode='$CODE' versionName='${TAG#v}'" "$RUNNER_TEMP/badging"
           "$tools/zipalign" -P 16 -f 4 app-release-unsigned.apk aligned.apk
+      - name: Verify exact bundled assets before signing
+        run: |
+          set -euo pipefail
+          python3 -I - aligned.apk <<'PY'
+          import hashlib, os, sys, zipfile
+          sha = os.environ['SEED_SHA256']
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              prefix = 'assets/seeddb/'
+              names = sorted(n for n in apk.namelist() if n.startswith(prefix))
+              if names != [prefix + n for n in ('seed-id.txt', 'seed.sha256', 'seed.zip')]:
+                  raise SystemExit('Missing, duplicate or unexpected seed files')
+              for name, value in [('seed-id.txt', os.environ['SEED_ID']), ('seed.sha256', sha)]:
+                  if apk.read(prefix + name) != (value + '\n').encode('ascii'):
+                      raise SystemExit('Incorrect ' + name)
+              info = apk.getinfo(prefix + 'seed.zip')
+              if info.compress_type != zipfile.ZIP_STORED or hashlib.sha256(apk.read(info)).hexdigest() != sha:
+                  raise SystemExit('Incorrect seed bytes or compression')
+          PY
       - name: Sign on isolated runner without repository checkout
         env:
           PREVIEW: ${{ needs.check.outputs.preview }}
@@ -196,6 +273,18 @@ jobs:
             --key-pass env:KEY_PASS --out "$ASSET" aligned.apk >/dev/null 2>&1 || { echo '::error::Signing failed'; exit 1; }
           unset STORE_PASS KEY_ALIAS KEY_PASS
           "$signer" verify "$ASSET"
+          if [[ $ASSET == Ceres-v0.0.5.apk ]]; then
+            "$signer" verify --print-certs "$ASSET" | grep -Fx 'Signer #1 certificate SHA-256 digest: 8c697df7adf18c50a5a4a3e84de8354c12d5420a62654f14a4f99f80bebf4c3c'
+          fi
+      - name: Confirm signed APK still carries the pinned seed
+        env:
+          ASSET: ${{ needs.check.outputs.asset }}
+        run: |
+          set -euo pipefail
+          unzip -p "$ASSET" assets/seeddb/seed.zip | sha256sum | grep -Fx "$SEED_SHA256  -"
+          cmp <(printf '%s\n' "$SEED_SHA256") <(unzip -p "$ASSET" assets/seeddb/seed.sha256)
+          cmp <(printf '%s\n' "$SEED_ID") <(unzip -p "$ASSET" assets/seeddb/seed-id.txt)
+          printf 'Seed: %s (%s)\n' "$SEED_ID" "$SEED_SHA256" >> "$GITHUB_STEP_SUMMARY"
           sha256sum "$ASSET" >> "$GITHUB_STEP_SUMMARY"
       - id: upload
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
@@ -240,5 +329,9 @@ jobs:
             gh release upload "$TAG" "$ASSET#$label"
           else
             [[ $GITHUB_EVENT_NAME != release ]] || exit 1
-            gh release create "$TAG" --verify-tag --prerelease --title "$TAG" --notes "$label" "$ASSET#$label"
+            if [[ $TAG == v0.0.5 && $PREVIEW == false ]]; then
+              gh release create "$TAG" --verify-tag --latest --title '谷神星 0.0.5' --notes 'A 股日线基础库与自动续建；新股、停复牌、退市风险识别；量化及预警联动。沿用 0.0.4 正式签名。' "$ASSET#$label"
+            else
+              gh release create "$TAG" --verify-tag --prerelease --title "$TAG" --notes "$label" "$ASSET#$label"
+            fi
           fi

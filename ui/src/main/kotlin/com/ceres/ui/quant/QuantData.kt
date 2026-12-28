@@ -9,6 +9,7 @@ import com.ceres.ui.theme.DisplayPrefs
 import com.ceres.data.ScreenHit
 import com.ceres.data.errorOrNull
 import com.ceres.data.localdb.DerivedMatrix
+import com.ceres.data.screen.LocalScreen
 import com.ceres.data.screen.QuantWarmup
 import com.ceres.data.screen.QuantWarmupState
 import kotlinx.coroutines.async
@@ -372,7 +373,7 @@ private suspend fun MarketRepository.applyRich(
     }
 
     // ---- 派生轴（量比以外的日线派生量）：走数据层的派生矩阵，扫全库而不是取样 ----
-    // 覆盖披露（r8p-03）：分子=矩阵真有的行数，分母=本轮数据层扫到的市场宽度。
+    // 分母是本轮进入精判的候选，分子取这些候选和矩阵的交集。
     var matrixCovered = 0
     val matrixNeeded = rows.size
     var pool = rows
@@ -402,7 +403,10 @@ private suspend fun MarketRepository.applyRich(
                     coarse(id, row).also { if (it) kept[id] = row }
                 }) {
                 is Result.Ok -> {
-                    matrixCovered = scan.value.scanned
+                    // 只统计本轮已有有效候选报价的交集；不能让已阻断行占精判上限，
+                    // 也不能拿全库行数除以粗筛后候选数（会出现覆盖率超过 100%）。
+                    val quoteById = rows.associateBy { it.secid }
+                    matrixCovered = quoteById.keys.count { it in allRows }
                     // 2026-11-27 修 P0-A：以前 `hitIds.take(400)` 一把截断，而 `scan()` 内部按 secid 升序，
                     // 于是"命中 5575 只"里只有 0.000x 段被取回 → 沪市 6 头、创业板 30x、科创 688 整批消失。
                     // 现在：先按**可比指标**排序（涨幅 5 日、其次距 60 日高），再分批 400 取行情精判，
@@ -414,14 +418,13 @@ private suspend fun MarketRepository.applyRich(
                     }.thenByDescending {
                         kept[it]?.get(DerivedMatrix.Col.DIST60) ?: Double.NEGATIVE_INFINITY
                     }
-                    val hitIds = scan.value.hits.map { it.secid }.sortedWith(idOrder)
+                    val hitIds = scan.value.hits.map { it.secid }.filter { it in quoteById }.sortedWith(idOrder)
                     rowMap = hitIds.mapNotNull { id -> kept[id]?.let { id to it } }.toMap()
 
                     // 本轮已取到的全市场快照行**（`rows`），不再为每个候选批量重打 `quotesBatch` /
                     // `quotesWithValuation`。原来这一步会逐批联网：弱网/限速时一批失败整批为空 →
                     // 命中直接变 0（实测 118s 后「命中 0 只」），或被 25s 超时误杀。
                     // `rows` 就是同一 snapshot 经同一 filter 过完旧轴的结果（判据口径一致）。
-                    val quoteById = rows.associateBy { it.secid }
                     val gathered = ArrayList<Quote>(minOf(hitIds.size, DERIVED_MAX_ROWS))
                     var from = 0
                     var staged: List<ScreenHit> = emptyList()
@@ -437,7 +440,7 @@ private suspend fun MarketRepository.applyRich(
                         // 本地快照行查表（零联网）。查不到 = 旧轴没放行它（`rows` 是同一 `filter`
                         // 过完 `LocalScreen` 的结果），按未命中处理。
                         val got = batch.mapNotNull { quoteById[it] }
-                        gathered += got.filter { it.isTradableStock() }
+                        gathered += got.filter { it.isTradableStock(filter.suspended) }
                         from = to
                         staged = Screening.evaluateAll(filter, gathered, order = screenHitComparator(sort)) { q ->
                             val base = Derived.of(q, null, null)
@@ -515,7 +518,9 @@ private suspend fun MarketRepository.applyRich(
         // 返回空 outcome 由调用方按"没有命中"处理，比造一句错误原因诚实。
         return@applyRich RichOutcome(
             quotes = emptyList(), hits = emptyList(), note = null,
-            scanned = scannedRows, derived = usesDerived, exhausted = true,
+            scanned = scannedRows, derived = usesDerived, exhausted = exhausted,
+            coarse = rowMap.size, derivedCovered = matrixCovered,
+            derivedNeeded = if (usesDerived) matrixNeeded else 0,
         )
     }
     if (filter.hasFundamentalAxes) {
@@ -693,7 +698,7 @@ private suspend fun MarketRepository.applyRich(
         confirmScope = confirmScope ?: finScope,
         // 粗筛是"富轴放行的候选"，命中是"精判之后"。两个数分别进 ScanSummary.coarse/hits。
         coarse = if (usesDerived) rowMap.size else 0,
-        // 覆盖披露（r8p-03 / r8p-10）：分母用"数据层扫到的市场宽度"，分子用矩阵实际有的行数。
+        // 覆盖披露只比较同一批候选。
         derivedCovered = if (usesDerived) matrixCovered else 0,
         derivedNeeded = if (usesDerived) matrixNeeded else 0,
         // 估值覆盖：只在真有估值条件时才算（否则这个数没有读者）。
@@ -766,7 +771,7 @@ object QuantMemo {
 
     fun keyOf(filter: ScreenFilter, sort: SortKey, weights: FactorWeights = QuantScore.MID): String =
         com.ceres.ui.theme.DisplayPrefs.marketMode + "|" + filter.toString() + "|" + sort.name +
-            "|" + weights.label
+            "|" + weights.label + "|" + LocalScreen.statusKey()
 
     /** 与数据层 `screenMemoTtl()` 同口径：交易时段 60s，收盘后 600s。 */
     fun ttlMs(): Long {
@@ -786,8 +791,10 @@ object QuantMemo {
     }
 
     fun put(filter: ScreenFilter, sort: SortKey, result: QuantResult, weights: FactorWeights = QuantScore.MID) {
-        map[keyOf(filter, sort, weights)] = Entry(nowMs(), result)
+        putComputed(keyOf(filter, sort, weights), result)
     }
+
+    internal fun putComputed(key: String, result: QuantResult) { map[key] = Entry(nowMs(), result) }
 
     /** 探针用：清空（等价"冷启动"）。 */
     fun clear() { map.clear(); hits = 0; misses = 0; lastHitAgeMs = 0 }
@@ -831,6 +838,7 @@ suspend fun loadQuant(
     val f = if (force) filter.copy(nonce = System.currentTimeMillis()) else filter
     // 踢成品记忆必须用**原键**（不带 nonce）：QuantMemo 的键含 `filter.toString()`，
     // 用带 nonce 的 f 去 evict 会踢不到旧条目。
+    val resultKey = QuantMemo.keyOf(filter, sort, weights)
     if (force) QuantMemo.evict(filter, sort, weights) else
         QuantMemo.get(f, sort, weights)?.let { return Result.Ok(it) }
     // 成品记忆命中 → **连 applyRich 都不跑**（这是"点进去不再重扫"的关键，不只是省网络）
@@ -876,7 +884,8 @@ suspend fun loadQuant(
     // 财务未备齐的结果**不进成品记忆**：否则财务恢复后同一条件仍命中旧缓存（0 命中被固化）。
     // force 的正确语义是"绕过这一次"，不是"换一个新键永久缓存"：用原 filter 写回，
 
-    if (!scored2.financeMissing) QuantMemo.put(filter, sort, scored2, weights)
+    if (resultKey != QuantMemo.keyOf(filter, sort, weights)) return Result.Err("筛选期间市场或交易状态已更新，请重新筛选")
+    if (!scored2.financeMissing && scored2.note?.startsWith("旧盘快照") != true) QuantMemo.putComputed(resultKey, scored2)
     return Result.Ok(scored2)
 }
 
@@ -960,7 +969,7 @@ private fun failedQuant(why: String): QuantResult = QuantResult(
  * 为什么不能只改文案：`Strategy.kt` 的 desc 明写"不扫全市场"，执行器却扫了全市场，
  * 是界面承诺与行为不一致，不是措辞问题。
  *
- * 口径必须如实写进 `note` 与 `scan`：`fullScan=false`（不是全市场），`scanned=自选只数`，
+ * 口径必须如实写进 `note` 与 `scan`：`fullScan=false`（不是全市场），`scanned=实际收到的报价数`，
  * 抬头于是按"样本内命中"的写法读，不会有人把它读成"全市场结论"。
  */
 private suspend fun loadQuantUniverse(
@@ -982,15 +991,16 @@ private suspend fun loadQuantUniverse(
     }
     val got = repo.quotesWithValuation(universe)
     val err = got.errorOrNull()
-    val rows = (got as? Result.Ok)?.value.orEmpty().filter { it.isTradableStock() }
+    val quotes = (got as? Result.Ok)?.value.orEmpty()
+    val rows = quotes.filter { it.isTradableStock(filter.suspended) }
     if (rows.isEmpty()) {
         return Result.Ok(
             QuantResult(
                 quotes = emptyList(),
                 source = QuantSource.SCREEN,
-                note = err?.let { "自选行情没取到：$it" } ?: "自选池里没有可交易的票（停牌/无价的不参与）",
+                note = err?.let { "自选行情没取到：$it" } ?: "自选池暂无符合交易状态与报价要求的股票",
                 loading = false,
-                scan = ScanSummary(scanned = universe.size, fullScan = false),
+                scan = ScanSummary(scanned = quotes.size, fullScan = false),
             )
         )
     }
@@ -1001,8 +1011,8 @@ private suspend fun loadQuantUniverse(
             source = QuantSource.SCREEN,
             note = "只在自选池 ${universe.size} 只里筛（不扫全市场）",
             scan = ScanSummary(
-                scanned = universe.size,
-                coarse = universe.size,
+                scanned = quotes.size,
+                coarse = rows.size,
                 derivedCovered = rich.derivedCovered,
                 derivedNeeded = rich.derivedNeeded,
                 peCovered = rich.peCovered,
@@ -1078,7 +1088,7 @@ suspend fun loadQuantFresh(
             if (financeBlocked) append("；当前条件用了这些轴，命中数（尤其 0）不代表市场没有符合条件的标的")
         }
     } else null
-    val rows = screen.quotes.filter { it.isTradableStock() }
+    val rows = screen.quotes.filter { it.isTradableStock(filter.suspended) }
     if (rows.isEmpty()) {
         // 全市场扫过、确实没有符合条件的票：来源仍是 SCREEN，不是降级、也不印"取样"。
         // 但财务未备齐且条件用到财务/估值轴时，0 命中**不是**市场结论（`financeBlocked`）。

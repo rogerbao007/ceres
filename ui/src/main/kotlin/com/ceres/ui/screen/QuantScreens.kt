@@ -1180,7 +1180,7 @@ fun QuantResultScreen(state: AppState, mode: QuantMode, strategyId: String?) {
         loaded = boardCode.isEmpty() || !boardCons.loading,
         error = boardCons.error,
     )
-    val beforeScope = snap.result.quotes.filter { it.isTradableStock() }
+    val beforeScope = snap.result.quotes.filter { it.isTradableStock(filter.suspended) }
     val rows = beforeScope.withinScope(boardScope)
     // 短线档的「命中理由」不由页面拼，而是问引擎（ShortPool）：它才知道哪几条达标、哪几条缺数据。
     // **盘中项是真去取的**（`enrichShort`：flowSnapshot 取六项资金、Quote.high 算回落、

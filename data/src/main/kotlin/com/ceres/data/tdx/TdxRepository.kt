@@ -15,6 +15,8 @@ import com.ceres.data.localdb.AdjFit
 import com.ceres.data.localdb.BarsFreshness
 import com.ceres.data.localdb.LocalDb
 import com.ceres.data.localdb.LocalDbFormat
+import com.ceres.data.localdb.validRawDay
+import com.ceres.data.localdb.settledDate
 import com.ceres.data.axdata.ExchangeCalendar
 import com.ceres.data.diag.RuntimeLog
 import com.ceres.data.BookLevel
@@ -597,7 +599,8 @@ class TdxRepository(
                     }
                 }
             }
-            val local = (localRaw ?: localLegacy).orEmpty()
+            // 禁止把复权历史与这次取回的原始价拼到一个 raw 包。
+            val local = (if (storeRaw) localRaw else localLegacy).orEmpty()
             val datasetId = if (storeRaw) rawDs else legacyDs
 
             // 2) 判据统一走 BarsGate（与东财腿、localdb 建库同一套）。
@@ -789,11 +792,22 @@ class TdxRepository(
         val db = localDb ?: return false
         if (bars.isEmpty()) return false
         // raw 模式：写进 `-raw` 数据集并打 FLAG_ADJ_RAW（读侧据此决定折不折）；否则走老路径
-        val storeRaw = adjust == TdxPeriod.ADJUST_NONE || localDb?.readFactors(order.market)?.of(order.code) != null
+        val storeRaw = adjust == TdxPeriod.ADJUST_NONE
         val datasetId = if (storeRaw) rawDatasetIdOf(order.market, period) else datasetIdOf(order.market, period, adjust)
         val writeAdjust = if (storeRaw) LocalDbFormat.ADJUST_NONE else adjust
         val shard = hotPackNo(order.code)
+        // 浏览写回是附带收益：让给正在建库/导入/清空的长事务，绝不让前台等几分钟。
+        if (!db.access.writer.tryLock()) return false
         return try {
+            val current = db.entryOf(datasetId, order.code)
+            if (current != null && current.packNo != shard) return false // 不搬移/截短建库器的长历史
+            val safe = if (storeRaw && period == TdxPeriod.DAY) {
+                val target = settledDate()
+                bars.filter { it.validRawDay(target) }
+            } else bars
+            if (safe.isEmpty()) return false
+            if (current != null && storeRaw && (current.barCount > safe.size ||
+                    current.lastDay > LocalDbFormat.dayOf(safe.last().date))) return false
             val existing = db.itemsInPack(datasetId, shard)
             if (existing.size >= HOT_PACK_MAX_CODES && existing.none { it.code == order.code }) {
                 if (RuntimeLog.enabled) {
@@ -804,8 +818,10 @@ class TdxRepository(
             // 整包重写：包内别的票必须原样带上，自己这只用新的整份替换
             val items = ArrayList<LocalDb.BarItem>(existing.size + 1)
             for (it in existing) if (it.code != order.code) items += it
-            items += LocalDb.BarItem(order.code, decimalOfCode(order.code), bars.takeLast(HOT_STORE_BARS))
+            items += LocalDb.BarItem(order.code, decimalOf("${order.market}.${order.code}"), safe.takeLast(HOT_STORE_BARS))
             db.writePack(datasetId, kindOfPeriod(order), order.market, shard, writeAdjust, items, raw = storeRaw)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             // 代表性异常：磁盘满（IOException）、被其它进程锁住、数据集目录只读。
             // 写回失败不影响本次返回，但必须留痕 —— 否则"为什么每次都要联网"永远查不出来。
@@ -813,7 +829,7 @@ class TdxRepository(
                 RuntimeLog.warn("TDX", "localdb 写回失败 $datasetId ${order.code}：${e.javaClass.simpleName} ${e.message}")
             }
             false
-        }
+        } finally { db.access.writer.unlock() }
     }
 
     /**
@@ -1412,7 +1428,8 @@ class TdxRepository(
             }
             // 现价：榜单行自带 price
             if (f.price != null && f.price.matches(r.price) != true) continue
-            out += toQuote(r, null)
+            val quote = toQuote(r, null)
+            if (com.ceres.data.screen.LocalScreen.accepts(quote, f.suspended)) out += quote
         }
         return out
     }
@@ -2276,7 +2293,7 @@ class TdxRepository(
     private fun screenApply(source: List<Quote>, f: ScreenFilter): List<Quote> {
         val out = ArrayList<Quote>(source.size)
         for (q in source) {
-            if (q.price <= 0.0) continue                        // 停牌 / 未开盘
+            if (!com.ceres.data.screen.LocalScreen.accepts(q, f.suspended)) continue
             // 只留沪深（market 0/1）：`QuantFilter.isTradableStock()` 就是这么判的，
             // 北交所（market 2）在 UI 口径里不是"可交易 A 股"。这里同口径收口，否则候选里会混进
 
@@ -3187,7 +3204,7 @@ class TdxRepository(
     private fun limitPercent(kind: TdxKind, market: Int, code: String, name: String): Double = when {
         kind == TdxKind.BOND || kind == TdxKind.INDEX -> 0.0
         code.startsWith("899") || code.startsWith("880") -> 0.0
-        code.startsWith("300") || code.startsWith("301") ||
+        code.startsWith("300") || code.startsWith("301") || code.startsWith("302") ||
             code.startsWith("688") || code.startsWith("689") -> 0.20
         code.startsWith("920") || code.startsWith("43") ||
             code.startsWith("83") || code.startsWith("87") -> 0.30

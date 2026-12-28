@@ -285,6 +285,7 @@ fun marketTag(secid: String): String? {
             code.startsWith("4") || code.startsWith("8") -> "三板"
             else -> null
         }
+        "2" -> if (com.ceres.data.tdx.TdxKind.classify(2, code) == com.ceres.data.tdx.TdxKind.STOCK) "北" else null
         "116" -> "港"
         "105", "106", "107" -> "美"
         "113", "8", "28" -> "期"
@@ -519,12 +520,16 @@ fun QuoteRow(
     showAmount: Boolean = DisplayPrefs.showAmountCol,
 
     netInflowFallback: Boolean = false,
+    /** 自选页面记忆的量额不能充当复牌成交证据。 */
+    originalQuote: Quote = quote,
 ) {
     val pal = Pal.current
     val compact = DisplayPrefs.compact
     val meta = MaterialTheme.colorScheme.onSurfaceVariant
     // 涨跌停高亮（设置 → 行情 → 涨跌停高亮，键 limitHighlight）：关掉时完全不画额外强调
-    val lim = if (DisplayPrefs.limitHighlight) limitKind(quote) else 0
+    val security = observeSecurity(quote.secid, originalQuote)
+    val referenceOnly = security?.referenceOnly(originalQuote) == true
+    val lim = if (!referenceOnly && DisplayPrefs.limitHighlight) limitKind(quote) else 0
     val limColor = when (lim) {
         1 -> pal.limitUp
         -1 -> pal.limitDown
@@ -581,7 +586,7 @@ fun QuoteRow(
                 Text(displayCode(quote.code), style = MaterialTheme.typography.labelSmall, color = meta)
                 // 主力净流入：有值就跟着代码显示（榜单「净流入」分类与自选页共用这一行），
                 // 数据源不给时只有榜单的净流入分类才写明「—」，别的分类干脆不占位。
-                if (quote.netInflow != 0.0 || netInflowFallback) {
+                if (!referenceOnly && (quote.netInflow != 0.0 || netInflowFallback)) {
                     Text(" · ", style = MaterialTheme.typography.labelSmall, color = meta.copy(alpha = 0.4f))
                     // 港美的净流入是原币种：同一行里挂着成交额后缀，这里也必须标，不能一处标一处不标
                     val inflowCc = currencyCode(quote.secid)
@@ -597,7 +602,7 @@ fun QuoteRow(
                         maxLines = 1,
                     )
                 }
-                if (quote.turnover > 0 && DisplayPrefs.showTurnover) {
+                if (!referenceOnly && quote.turnover > 0 && DisplayPrefs.showTurnover) {
                     Text(" · ", style = MaterialTheme.typography.labelSmall, color = meta.copy(alpha = 0.4f))
                     Text(
                         "换手 " + formatPctBare(quote.turnover) + "%",
@@ -606,6 +611,9 @@ fun QuoteRow(
                         maxLines = 1,
                     )
                 }
+            }
+            security?.summary(originalQuote)?.takeIf { it.isNotEmpty() }?.let { label ->
+                Text(label, style = MaterialTheme.typography.labelSmall, color = meta)
             }
         }
         // 中间数据列：成交额 / 成交量（左对齐，固定宽度避免名字长短影响对齐）。
@@ -617,7 +625,7 @@ fun QuoteRow(
 
         // 另外值本身也不再允许出现 `--`：成交额与成交量互为兜底（量×100×价 ↔ 额），
         // 两个源都缺才显示「—」，而且那是真的没有数据，不是我们丢了。
-        if (showAmount && DisplayPrefs.showAmountCol) {
+        if (!referenceOnly && showAmount && DisplayPrefs.showAmountCol) {
             // 港美的量是股、金额是原币种（HKD/USD），换算系数与后缀都跟市场走，
             // 否则同一只票在列表写「万手」、在详情写「万股」，或者 278 亿被读成人民币亿。
             // 单位由数据层声明（`volumeUnit`），不再按 secid 猜市场口径。
@@ -665,7 +673,7 @@ fun QuoteRow(
             }
         }
         if (showSpark && DisplayPrefs.showSparkline) {
-            val c = quoteTone(quote, pal)
+            val c = if (referenceOnly) pal.flat else quoteTone(quote, pal)
             Sparkline(
                 values = spark.orEmpty(),
                 lineColor = c,
@@ -681,6 +689,12 @@ fun QuoteRow(
         // flashKey 必须带上 secid —— 同一位置换股票时价格可能恰好相同，只比价格会误判成"没变"。
         // 平盘（direction=0）/ 未知（null）/ 无前值 一律不闪；缩放动效档（REDUCED）也关掉。
         Column(horizontalAlignment = Alignment.End, modifier = Modifier.width(OsMetrics.priceColumn)) {
+            if (referenceOnly) {
+                val reference = security?.referencePrice(quote.secid, quote)
+                Text(reference?.let { formatPrice(it) } ?: "—", color = meta, style = MaterialTheme.typography.titleMedium)
+                Text(if (reference != null) "参考·非实时" else "暂无报价", color = meta, style = MaterialTheme.typography.labelSmall)
+                return@Column
+            }
             // 骨架行（数据层先用磁盘快照顶住首帧）要看得出来：价格与涨跌压到 70% 不透明度，
             // 刷新到实时（stale=false）自动恢复。不用红绿区分——那会和涨跌色撞车。
             val staleAlpha = if (quote.stale) 0.7f else 1f

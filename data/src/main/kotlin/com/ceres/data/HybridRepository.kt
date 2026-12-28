@@ -1708,7 +1708,7 @@ class HybridRepository(
             return "该标的由期货源提供，期货行情不在 A 股页显示"
         }
         if (fast != null && !tdxUp()) return "行情源暂不可用"
-        return "数据源零行（代码可能已退市，或不在该源列表里）"
+        return "数据源未返回该标的行情"
     }
 
     private suspend fun quotesCore(secids: List<String>): Result<List<Quote>> {
@@ -3137,7 +3137,8 @@ class HybridRepository(
     }
 
     override suspend fun screenEx(filter: ScreenFilter): Result<ScreenResult> {
-        val memoKey = filter.toString()
+        val local = com.ceres.data.screen.LocalScreen
+        val memoKey = filter.toString() + "|" + local.statusKey()
         val now = System.currentTimeMillis()
         screenMemo[memoKey]?.let {
             if (now - it.at <= screenMemoTtl()) {
@@ -3171,7 +3172,15 @@ class HybridRepository(
         }
         // 本地判据只有一份（`LocalScreen`）；命中集**不截断**：`applyRich` 要在全部旧轴命中行上
         // 判富条件（截断会让"命中数"只是一个下界）。
-        val hits = com.ceres.data.screen.LocalScreen.filter(snap.rows, filter)
+        // 复牌不追溯：旧场次内停牌留下的昨收，不能拿来充当复牌后的现价；
+        // 反向也要拦住今天已停牌但旧盘有有效报价的票。
+        val day = local.liveDay()
+        val candidates = local.filter(snap.rows, filter, snap.sessionKey.ifBlank { day })
+        val hits = if (snap.sessionKey == day) candidates else candidates.filter { q ->
+            val today = com.ceres.data.status.SecurityStatusStore.lookup(q.secid, day)
+            local.accepts(q, filter.suspended, day) &&
+                !(today?.kind == com.ceres.data.status.SecurityKind.RESUMED && snap.sessionKey < today.fromDay)
+        }
         val out = ScreenResult(
             quotes = hits,
             // 给人看的数据层交代（全市场 N 只 · HH:mm 落盘/内存/刚拉取 · 场次）
@@ -3179,7 +3188,7 @@ class HybridRepository(
             // R12 Phase 2：旧盘（origin=stale）必须**单独一套措辞**，可机读分支：
             //   「旧盘快照 · 场次 2026-12-18 · 15:03 落盘（后台刷新中）」
             // 不能沿用 fresh 的「NN 只 · HH:mm 落盘快照（场次 …）」——那句话会被读成"这就是现在的数"。
-            note = if (snap.origin == "stale") staleNoteOf(snap) else snap.line(),
+            note = if (snap.origin == "stale" || snap.sessionKey != day) staleNoteOf(snap) else snap.line(),
             scanned = snap.rows.size,
             scannedFull = true,
             // r8p-04：行数（5587）已经由 `note = snap.line()` 说过一次，抬头又印「已扫 N 只」——
@@ -3188,7 +3197,7 @@ class HybridRepository(
         )
         val res = Result.Ok(out)
 
-        screenMemo[memoKey] = ScreenMemo(now, res)
+        if (snap.origin != "stale" && snap.sessionKey == day) screenMemo[memoKey] = ScreenMemo(now, res)
         return res
     }
 
@@ -3416,7 +3425,13 @@ class HybridRepository(
     private fun kickMatrixBuild(db: com.ceres.data.localdb.LocalDb) {
         if (!matrixBuildOnce.compareAndSet(false, true)) return
         bg.launch {
-            val once = runCatching { com.ceres.data.localdb.DerivedMatrix.buildMatrix(db, com.ceres.data.clock.MarketClock.todayKey()) }
+            val once = runCatching {
+                db.access.matrix.withLock {
+                    val date = com.ceres.data.localdb.readLocalDbStats(db).lastDay
+                        ?: return@withLock Result.Err("没有可用日线")
+                    com.ceres.data.localdb.DerivedMatrix.buildMatrix(db, date)
+                }
+            }
             val r = once.getOrNull()
             when {
                 r == null -> {

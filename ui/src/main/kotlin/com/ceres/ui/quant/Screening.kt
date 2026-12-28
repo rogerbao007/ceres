@@ -11,7 +11,6 @@ import com.ceres.data.ScreenFilter
 import com.ceres.data.ScreenHit
 import com.ceres.data.ScreenGroup
 import com.ceres.data.Tri
-import com.ceres.data.units.SecurityKind
 import com.ceres.data.units.Units
 import java.util.Locale
 import com.ceres.data.units.PctBasis
@@ -193,19 +192,7 @@ object Screening {
         var avail = 0
 
         // ---- 0. 交易范围：指数/基金/转债不进股票选股结果（数据层 `Units` 是唯一判据）----
-        if (Units.kindOf(quote.secid) != SecurityKind.STOCK) return null
-        // 停牌的唯一判据放在**一处**（原来下面 `when (filter.suspended)` 里
-        // `Tri.ANY` 与 `Tri.NO` 写的是同一个动作 `if (quote.suspended) return null`，
-        // 等于"不限停牌"与"只要非停牌"没有区别 —— 三态退化成两态，是 2026-12-08 实测抓出的死分支）。
-        // 现在如实收敛：
-        //  · `Tri.YES`（只要停牌）→ 放行，但下面 `price <= 0.0` 仍会剔除无有效价的票；
-        //  · `Tri.ANY` / `Tri.NO` → 都排除停牌票。**为什么 ANY 也不能放行**：数据层对停牌股
-        //    给的是"昨日收盘 + suspended=true"，`ui/src/main/kotlin/com/ceres/ui/quant/QuantFilter.kt:87`
-        //    的 `!suspended && price > 0.0` 也印证停牌票没有可交易的现价；
-        //    放进来只会得到一条"价格是旧的、涨跌幅是 0"的假命中。
-        // 所以这里**不再假装三态**：写死一个判据，并把 UI 侧的三态选项收成两态。
-        if (quote.suspended && filter.suspended != Tri.YES) return null
-        if (quote.price <= 0.0) return null
+        if (!quote.isTradableStock(filter.suspended)) return null
 
         // ---- 1. 离散轴 ----
         val isSt = quote.name.startsWith(ST_PREFIX) || quote.name.startsWith("*$ST_PREFIX")
@@ -214,8 +201,6 @@ object Screening {
             Tri.NO -> if (isSt) return null
             Tri.YES -> if (!isSt) return null
         }
-        // 停牌已在 §0 那一处判完（见那条注释）；这里只剩 YES 的正向要求。
-        if (filter.suspended == Tri.YES && !quote.suspended) return null
         if (filter.markets.isNotEmpty()) {
             val mk = marketKeyOf(quote.secid)
             if (mk != null && mk !in filter.markets) return null

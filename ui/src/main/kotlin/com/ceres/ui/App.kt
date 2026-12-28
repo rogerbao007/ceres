@@ -1859,15 +1859,15 @@ fun previewState(name: String): AppState {
         "material-settings", "settings-material" -> Route.Settings(setOf("外观材质"))
         "font-settings", "settings-font" -> Route.Settings(setOf("字体"))
         "storage-settings", "settings-storage", "perf-storage" -> Route.Settings(setOf("存储"))
-        // 本地数据库（K 线离线库）：三种状态都要能定格出图（真机上是真建库器，预览走 DemoHost）
-        "localdb-settings", "localdb-idle", "settings-localdb" -> Route.Settings(setOf("本地数据库"))
-        "localdb-running" -> {
-            com.ceres.ui.data.LocalDbHosts.installPreview("running")
+        // 本地库预览：使用真组件和定格的会话，不读写磁盘。
+        "localdb-settings", "settings-localdb" -> Route.Settings(setOf("本地数据库"))
+        "localdb-idle", "localdb-running", "localdb-done", "localdb-maintaining", "localdb-error", "localdb-paused" -> {
+            com.ceres.ui.data.LocalDbHosts.installPreview(routeKey.substringAfterLast('-'))
             Route.Settings(setOf("本地数据库"))
         }
-        "localdb-done" -> {
-            com.ceres.ui.data.LocalDbHosts.installPreview("done")
-            Route.Settings(setOf("本地数据库"))
+        "profile-localdb-running", "profile-localdb-maintaining", "profile-localdb-error", "profile-localdb-paused" -> {
+            com.ceres.ui.data.LocalDbHosts.installPreview(routeKey.substringAfterLast('-'))
+            Route.Profile
         }
         "about" -> Route.About
         // 设置页分组直达（离屏要看到"源清单 / 今日策略"这些只在组内才渲染的块）

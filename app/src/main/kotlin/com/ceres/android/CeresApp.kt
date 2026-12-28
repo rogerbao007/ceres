@@ -1,11 +1,21 @@
 package com.ceres.android
 
 import android.app.Application
+import com.ceres.data.diag.RuntimeLog
+import com.ceres.data.status.SecurityStatusProvider
+import com.ceres.data.status.SecurityStatusStore
+import com.ceres.ui.data.AlertCheck
 import com.ceres.ui.data.KeyCipherRegistry
 import com.ceres.ui.perf.GpuCompute
 import com.ceres.android.gpu.OclHost
 import com.ceres.ui.data.WatchlistStorage
 import com.ceres.ui.theme.DisplayPrefs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * 应用级入口：只做一件与业务无关的事 —— 把 AOT 预热的投递挪到进程最早期（比首帧更早，
@@ -33,8 +43,15 @@ class CeresApp : Application() {
         runCatching { DisplayPrefs.load() }
         WatchlistStorage.kv = AndroidWatchlistStore(applicationContext)
         installAlertNotifications(applicationContext)
+        // 先绑定冷启动读盘屏障，再装 Worker；今日批量刷新不依赖建库开关、预警或界面重组。
+        val restored = statusScope.launch { restoreSecurityStatus() }
+        AlertCheck.awaitStatusRestore = { restored.join() }
+        AlertCheck.requestStatusRefresh = { requestSecurityStatus() }
+        requestSecurityStatus()
         // 预警后台检查：15 分钟一次（系统下限），联网才跑，已排过就 KEEP 不动
         installAlertWorker(applicationContext)
+        // 进程可能只由 WorkManager 唤醒；本地库也不能依赖 Activity 提供根目录和偏好。
+        LocalDbAndroid.install(applicationContext)
         // GPU 算力桥注入（2026-12-04）：`ui` 侧只声明接口，真正的 native 实现在 :app。
         // **这里不做探测**（探测要试 7 条路径 + JIT 编内核，几十毫秒），
 
@@ -53,4 +70,29 @@ class CeresApp : Application() {
         runCatching { com.ceres.ui.analysis.FreeLlmCatalog.warmUp() }
         com.ceres.data.perf.StartupSignal.mark("app.onCreate.end")
     }
+
+    private val statusScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var refreshing: Job? = null
+
+    /** 仅 IO 线程调用。Worker 再做一次幂等初始化，不依赖 Activity 或启动协程的先后。 */
+    internal fun restoreSecurityStatus() {
+        try {
+            SecurityStatusStore.init(LocalDbAndroid.root(this))
+        } catch (e: Exception) {
+            RuntimeLog.warn("security-status", "状态缓存未加载，保留行情判定：${e.message}")
+        }
+    }
+
+    /** 进程内共用正在执行的刷新；等待方超时不取消请求，也不会被阻塞式网络 IO 拖住。 */
+    @Synchronized
+    internal fun requestSecurityStatus(): Job = refreshing?.takeIf { it.isActive } ?: statusScope.launch {
+        try {
+            AlertCheck.awaitStatusRestore()
+            SecurityStatusProvider.refreshToday()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            RuntimeLog.warn("security-status", "今日状态刷新失败，保留有效缓存：${e.message}")
+        }
+    }.also { refreshing = it }
 }

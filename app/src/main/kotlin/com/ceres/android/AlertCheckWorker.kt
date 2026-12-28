@@ -17,6 +17,9 @@ import com.ceres.ui.data.AlertCheck
 import com.ceres.ui.data.AlertNotify
 import com.ceres.ui.theme.DisplayPrefs
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 后台预警检查（每 15 分钟一次，系统下限）。
@@ -46,10 +49,17 @@ class AlertCheckWorker(context: Context, params: WorkerParameters) : CoroutineWo
         val secids = AlertCheck.secidsToWatch(alerts, nowMs)
         if (secids.isEmpty()) return Result.success()
 
+        val app = applicationContext as? CeresApp
+        val refresh = if (app != null && secids.any { MarketMode.of(it) == MarketMode.CN }) {
+            withContext(Dispatchers.IO) { app.restoreSecurityStatus() }
+            app.requestSecurityStatus()
+        } else null
         val repo = SwitchableRepository(modeProvider = { MarketMode.fromKey(DisplayPrefs.marketMode) })
         val quotes = repo.quotes(secids).getOrNull() ?: return Result.retry()
+        if (refresh != null) withTimeoutOrNull(3_000L) { refresh.join() }
 
-        val outcome = AlertCheck.runOnceByMarket(alerts, quotes, nowMs, ::clockMarketOf)
+        // 刷新期间可能跨日、规则被编辑或前台已触发；只对最新规则及本次取到的行情判定。
+        val outcome = AlertCheck.runOnceByMarket(AlertStorage.load(), quotes, System.currentTimeMillis(), ::clockMarketOf)
         if (outcome.changed) {
             AlertStorage.save(outcome.alerts)
             outcome.firings.forEach { f -> AlertNotify.notifyHit(f.alert, f) }

@@ -346,7 +346,8 @@ private class ProfileStatus(
     val value: String?,
     val detail: String?,
     val tint: Color,
-    /** 有值才可点（现在只有「数据面健康」一条，点了进设置页的腿表）。 */
+    val detailLines: Int = 1,
+    /** 有值才可点。 */
     val onClick: (() -> Unit)? = null,
 )
 
@@ -386,6 +387,7 @@ private fun healthWord(h: DayPolicy.SourceHealth?): String = when (h?.status) {
 }
 
 
+@Composable
 private fun statusRows(state: AppState): List<ProfileStatus> {
     val rows = ArrayList<ProfileStatus>(4)
 
@@ -459,22 +461,22 @@ private fun statusRows(state: AppState): List<ProfileStatus> {
             )
         }
 
-    val dbStats = runCatching { LocalDbHosts.current.refreshStats() }.getOrNull()
-    val dbReason = runCatching { LocalDbHosts.current.unavailableReason() }.getOrNull()
+    val dbHost = LocalDbHosts.current
+    ObserveLocalDb(dbHost)
+    val db = dbHost.session
     rows += ProfileStatus(
         icon = Icons.Filled.MenuBook,
         title = "本地 K 线库",
-        value = when {
-            dbStats == null -> "读不到"
-            dbStats.built -> "已建 ${dbStats.codes} 只 · ${fmtBytes(dbStats.bytes)}"
-            else -> "未建立"
+        value = db.statusText,
+        detail = buildString {
+            append(db.coverageText())
+            if (db.running) db.progress?.let { append("\n本轮处理 ${it.done}/${it.total} 只") }
+            val error = db.startError ?: db.result?.abortedReason ?: db.failures.lastOrNull()?.reason ?: db.progress?.lastError
+            error?.let { append("\n手动建库：$it") }
         },
-        detail = when {
-            dbReason != null -> "建库器不可用：$dbReason"
-            dbStats?.built == true -> "更新至 ${dbStats.lastDay ?: "—"} · 上限 500MB"
-            else -> "高级设置 → 本地数据库 可一键建库"
-        },
+        detailLines = 13,
         tint = Color(0xFF8B5CF6),
+        onClick = { state.push(Route.Settings(open = setOf("本地数据库"), view = SettingsView.ADVANCED)) },
     )
 
     return rows
@@ -532,14 +534,6 @@ private fun ProbeStatusRow(state: AppState) {
             }
         },
     )
-}
-
-/** 字节 → 人读，与数据侧 `MemoryBudget.fmt` 同一套阈值（KB/MB/GB，一位小数）。 */
-private fun fmtBytes(bytes: Long): String = when {
-    bytes >= 1L shl 30 -> String.format(java.util.Locale.US, "%.1f GB", bytes / 1073741824.0)
-    bytes >= 1L shl 20 -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1048576.0)
-    bytes >= 1L shl 10 -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
-    else -> "$bytes B"
 }
 
 private fun periodLabel(): String = when (DisplayPrefs.defaultPeriod) {
@@ -660,7 +654,7 @@ private fun StatusRow(row: ProfileStatus) {
                 row.detail,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
+                maxLines = row.detailLines,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(start = 44.dp),
             )

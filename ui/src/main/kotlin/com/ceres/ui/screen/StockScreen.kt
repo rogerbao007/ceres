@@ -431,7 +431,12 @@ fun StockScreen(
     var profileOpen by remember(secid) { mutableStateOf(false) }
     var showSr by remember(DisplayPrefs.srEnabled) { mutableStateOf(DisplayPrefs.srEnabled) }
 
-    val q: Quote? = detail?.quote
+    val rawQuote = detail?.quote?.takeIf { it.secid == secid }
+    val security = com.ceres.ui.component.observeSecurity(secid, rawQuote)
+    val referenceOnly = security?.referenceOnly(rawQuote) == true
+    val noSession = security?.status?.blocksTrading == true
+    // 旧报价只供参考；不能作为当日量额、涨幅、图表补值、股息率或预警初始价。
+    val q = if (referenceOnly) rawQuote?.copy(price = 0.0, amount = 0.0, volume = 0.0) else rawQuote
     // CBG-2 页面数字 dump：抬头那三块数字（现价/昨收/涨幅）就是 C11 的"同一只票在两页同价"。
     // 抬头**不印**涨跌幅字段时按公式算 —— `Quote.pct` 与公式同源，但契约调试器要自己校验
     // 闭合，所以这里给 `formula` 口径：它验的正是 (price-prev)/prev 与 pct 是否一致。
@@ -801,7 +806,22 @@ fun StockScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 128.dp),
             ) {
                 item {
-                    if (q != null) HeroBlock(q, state, isIndex, secid)
+                    if (security != null) {
+                        val label = security.summary(rawQuote)
+                        if (label.isNotEmpty()) Text(label, style = MaterialTheme.typography.titleMedium,
+                            color = if (security.risk != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                        if (referenceOnly) {
+                            val reference = security.referencePrice(secid, rawQuote)
+                                ?: if (security.status?.kind == com.ceres.data.status.SecurityKind.PRE_IPO) null
+                                else volBase.lastOrNull { it.close.isFinite() && it.close > 0.0 }?.close
+                            Text(reference?.let { "参考价 ${formatPrice(it)} · 非实时" } ?: "暂无报价 —",
+                                style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        val evidence = security.evidence()
+                        if (evidence.isNotEmpty()) Text(evidence, style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (q != null && !referenceOnly) HeroBlock(q, state, isIndex, secid)
                     Spacer(Modifier.height(14.dp))
                 }
 
@@ -844,7 +864,7 @@ fun StockScreen(
                                 onSelect = { tab = it },
                             )
                         }
-                        IconButton(
+                        if (!noSession || tab.isKline) IconButton(
                             onClick = onOpenFullScreen ?: { state.push(Route.ChartFull(secid, name, tab)) },
                             modifier = Modifier.size(34.dp),
                         ) {
@@ -895,7 +915,13 @@ fun StockScreen(
                         )
                         Spacer(Modifier.height(6.dp))
                     }
-                    ChartArea(
+                    if (noSession && !tab.isKline) {
+                        com.ceres.ui.component.CapabilityNote(
+                            title = "当前没有交易时段数据",
+                            detail = "不展示旧分时、盘口和逐笔成交。历史行情可切换到日 K 查看。",
+                            compact = true, modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else ChartArea(
                         // 大屏主图高度（B-107）：按 LayoutPlan 的宽高比上限反算，手机不受影响（见 chartHeightFor）。
                         chartHeight = chartHeightFor(
                             plan.contentMaxWidth - 32.dp,
@@ -942,7 +968,7 @@ fun StockScreen(
                 // isIndex 这一层是**防御性**的：数据层已经拒发（`HybridRepository.book` 对指数返 Err），
                 // 但旧版本写进磁盘/缓存的 StockDetail 里仍带着那份伪五档（bid1=447003.12），
                 // 升级后第一次打开指数页会命中旧缓存 —— 界面这层必须自己也能拦住。
-                if (!isIndex && book != null && (book.bids.isNotEmpty() || book.asks.isNotEmpty())) {
+                if (!noSession && !isIndex && book != null && (book.bids.isNotEmpty() || book.asks.isNotEmpty())) {
                     item {
                         OsCard(Modifier.fillMaxWidth()) {
                             Row {
@@ -959,7 +985,7 @@ fun StockScreen(
 
                 // 能力差异（港美期）与取数失败（A 股这一轮没拿到）文案不同，且**都不给重试**：
                 // 能力差异重试必然同样结果；取数失败由页面自动刷新兜。
-                if (!isIndex && (book == null || (book.bids.isEmpty() && book.asks.isEmpty()))) {
+                if (!noSession && !isIndex && (book == null || (book.bids.isEmpty() && book.asks.isEmpty()))) {
                     val (capTitle, capDetail) = bookCapabilityCopy(secid)
                     item("book-capability") {
                         SectionHeader("五档盘口")
@@ -976,7 +1002,7 @@ fun StockScreen(
                 // 逐笔成交整块（含"没拿到也要说话"的分支）抽成 LazyListScope 扩展：
                 // 这个 composable 已经很大，IR lowering 曾在它上面 OOM（GC overhead limit），
                 // 把可选区块搬出去既减小栈、也让这段有自己的作用域。
-                tradesSection(
+                if (!noSession) tradesSection(
                     secid = secid,
                     isIndex = isIndex,
                     clockMarket = clockMarket,
@@ -993,7 +1019,7 @@ fun StockScreen(
                 // 「没查到」而不是「不分红」，这时写「—」，绝不能写 0.00%（港股/报表不可达的票会全变 0）。
                 val dps = detail?.dividendPerShare ?: 0.0
                 val dividendYear = detail?.dividendYear ?: 0
-                val dividendKnown = detail?.dividendKnown == true
+                val dividendKnown = detail?.dividendKnown == true && !referenceOnly && q?.hasPrice == true
                 val dividendYield = if (dividendKnown && dps > 0 && q != null && q.price > 0) {
                     dps / q.price * 100.0
                 } else {
@@ -1050,7 +1076,7 @@ fun StockScreen(
                     if (divCellAllowed) add("股息率" to dividendText)
 
                 }
-                val trading = if (q == null) emptyList() else buildList {
+                val trading = if (q == null || referenceOnly) emptyList() else buildList {
                     if (q.limitUp > 0) add("涨停价" to formatPrice(q.limitUp))
                     if (q.limitDown > 0) add("跌停价" to formatPrice(q.limitDown))
                     if (q.amplitude > 0) add("振幅" to String.format(java.util.Locale.US, "%.2f%%", q.amplitude))
@@ -1278,7 +1304,7 @@ fun StockScreen(
                 // 今天同一只票甚至会出现符号相反（600519：东财 -0.99 亿 vs 逐笔 +6.15 亿）。
 
                 val approxCapital = capital?.takeIf { it.origin == "tdx" }
-                if (approxCapital != null && !isIndex) {
+                if (!noSession && approxCapital != null && !isIndex) {
                     item {
                         Spacer(Modifier.height(16.dp))
                         SectionHeader("资金动向")
@@ -1292,7 +1318,7 @@ fun StockScreen(
                         )
                     }
                 }
-                if (capital == null && !isIndex) {
+                if (!noSession && capital == null && !isIndex) {
 
                     // 卡片不在、也没有任何解释，看起来像页面缺了一块。这里给一行原因，不算图表、不给重试。
                     // 2026-11-28 港美期货专项 T1：期货原来落进 `currencyCode == null` 的 else 分支，
@@ -1310,7 +1336,7 @@ fun StockScreen(
                         )
                     }
                 }
-                if (capital != null && approxCapital == null) {
+                if (!noSession && capital != null && approxCapital == null) {
                     item {
                         Spacer(Modifier.height(16.dp))
                         CapitalFlowCard(
@@ -2125,9 +2151,7 @@ private fun KLineBlock(
             } else {
                 Text(
                     // 同上：数据层写了原因就照它说（"源限流""该周期不提供"），
-                    // 只有它没写时才轮到"停牌/新上市"这类推断。
-                    barsRealProblem
-                        ?: "这个周期确实没有 K 线（停牌、新上市未满一个周期，或该市场不提供该周期）",
+                    barsRealProblem ?: "本次未取到这个周期的 K 线，可下拉刷新或切换周期",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -2447,7 +2471,6 @@ private fun HeroBlock(q: Quote, state: AppState, isIndex: Boolean = false, secid
             when {
                 // 市场小标（沪A/深A/港股…）**不再重复**：标题栏已经有 `MarketBadge`，
                 // 这里再挂一个会白占 60px，把右边的新鲜度文案挤成「更新于 02:34 · …」。
-                q.suspended -> Tag("停牌", pal.flat)
                 isIndex -> Tag("指数", color)
                 lim > 0 -> Tag("涨停", pal.limitUp)
                 lim < 0 -> Tag("跌停", pal.limitDown)
@@ -2698,7 +2721,7 @@ internal fun capitalReadout(
         // 报价未知：金额照样说（资金流是另一条腿，它自己有没有值由 cap 决定），但涨跌**不下结论**
         val sign = if (main >= 0) "净流入 " else "净流出 "
         return "主力" + sign + formatAmount(kotlin.math.abs(main)) +
-            "，" + dominant + "；股价这次没取到（停牌或该源没给当日报价），涨跌方向未知，不判多空"
+            "，" + dominant + "；缺少有效当日报价，涨跌方向未知，不判多空"
     }
     val price = when {
         changePct > 0.05 -> "股价 +" + String.format(java.util.Locale.US, "%.2f%%", changePct)

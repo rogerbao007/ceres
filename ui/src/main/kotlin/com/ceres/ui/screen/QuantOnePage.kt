@@ -73,6 +73,10 @@ import com.ceres.ui.quant.WATCHLIST_PRESET_ID
 import com.ceres.ui.quant.QuantMemo
 import com.ceres.ui.quant.QuantResult
 import com.ceres.ui.quant.QuantSaved
+import com.ceres.data.screen.LocalScreen
+import com.ceres.data.status.SecurityStatusStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.ceres.ui.quant.allRows
 import com.ceres.ui.quant.visibleRows
 import com.ceres.ui.quant.sigOf
@@ -183,6 +187,16 @@ fun QuantOnePage(
     // 界面必须提示（否则空列表会被误读成"市场没有"）。
     var scanSigAt by remember(mode0) { mutableStateOf("") }
     val modeCache = remember { mutableStateMapOf<String, ModeCacheEntry>() }
+    var resultStatus by remember { mutableStateOf("") }
+
+    LaunchedEffect(mode0, strategy) {
+        SecurityStatusStore.revision.collectLatest {
+            if (one.phase == OnePhase.READY && resultStatus != LocalScreen.statusKey()) {
+                one = OneState(mode = one.mode, strategy = one.strategy, threshold = one.threshold,
+                    draft = one.draft, presetSel = one.presetSel, snapshotAt = one.snapshotAt)
+            }
+        }
+    }
 
 
 
@@ -193,6 +207,7 @@ fun QuantOnePage(
         scanInFlightMode = one.mode
 
         val scanMode = one.mode
+        val statusAtStart = LocalScreen.statusKey()
         val savedKey = QuantSaved.keyOf(scanMode, one.presetSel, one.draft)
         val slot = QuantSaved.slotOf(scanMode)
         one = reduce(one, OneEvent.StartScan)
@@ -225,6 +240,12 @@ fun QuantOnePage(
                         }
                     }.awaitAll()
                 }
+                if (statusAtStart != LocalScreen.statusKey()) {
+                    if (mySeq == scanSeq && one.mode == scanMode) {
+                        one = reduce(one, OneEvent.Fail("筛选期间交易状态已更新，请重新筛选"))
+                    }
+                    return@launch
+                }
                 val oks = parts.mapNotNull { (n, r) ->
                     val v = (r as? com.ceres.data.Result.Ok)?.value ?: return@mapNotNull null
                     if (v.loading || v.source == QuantSource.NONE || v.source == QuantSource.WARMING) return@mapNotNull null
@@ -255,15 +276,19 @@ fun QuantOnePage(
                 val snapAt = if (one.mode == scanMode) one.snapshotAt else null
                 val sessionKey = runCatching { com.ceres.data.screen.SnapshotBank.sessionKeyFor(nowAt) }.getOrDefault("")
 
+                if (mySeq == scanSeq && one.mode == scanMode) {
+                    resultStatus = statusAtStart
+                    one = reduce(one, OneEvent.Done(merged))
+                    one = reduce(one, OneEvent.Tags(tags))
+                }
+                if (oks.any { it.second.note?.startsWith("旧盘快照") == true }) return@launch
                 modeCache[savedKey] = ModeCacheEntry(savedKey, nowAt, sessionKey, merged, tags, snapAt)
                 val rowsForSaved = allRows(
                     OneState(mode = scanMode, threshold = one.threshold, hits = merged.hits, scores = merged.scores),
                     tags,
                 )
-                runCatching { QuantSaved.write(savedKey, merged, rowsForSaved, tags, snapAt, at = nowAt, slot = slot) }
-                if (mySeq == scanSeq && one.mode == scanMode) {
-                    one = reduce(one, OneEvent.Done(merged))
-                    one = reduce(one, OneEvent.Tags(tags))
+                withContext(Dispatchers.IO) {
+                    runCatching { QuantSaved.write(savedKey, merged, rowsForSaved, tags, snapAt, at = nowAt, slot = slot) }
                 }
             } finally {
                 if (mySeq == scanSeq) {
@@ -275,18 +300,22 @@ fun QuantOnePage(
     }
 
 
-    fun restoreCached(): Boolean {
+    suspend fun restoreCached(): Boolean {
         val key = QuantSaved.keyOf(one.mode, one.presetSel, one.draft)
         val mem = modeCache[key]
         // 0 命中也是合法成品（真结论），也必须能恢复。
         if (mem != null) {
+            resultStatus = LocalScreen.statusKey()
             one = reduce(one, OneEvent.Done(mem.result))
             one = reduce(one, OneEvent.Tags(mem.tags))
             mem.snapshotAt?.let { one = reduce(one, OneEvent.Snapshot(it)) }
             return true
         }
-        val saved = runCatching { QuantSaved.read(key, QuantSaved.slotOf(one.mode)) }.getOrNull()
+        val slot = QuantSaved.slotOf(one.mode)
+        val saved = withContext(Dispatchers.IO) { runCatching { QuantSaved.read(key, slot) }.getOrNull() }
+        if (one.phase != OnePhase.IDLE || key != QuantSaved.keyOf(one.mode, one.presetSel, one.draft)) return false
         if (saved != null && (saved.scan.scanned > 0 || saved.rows.isNotEmpty())) {
+            resultStatus = LocalScreen.statusKey()
             val r = saved.toResult()
             modeCache[key] = ModeCacheEntry(key, saved.at, saved.sessionKey, r, saved.tags, saved.snapshotAt)
             one = reduce(one, OneEvent.Done(r))
@@ -323,7 +352,7 @@ fun QuantOnePage(
         }
         showAll = false
         if (one.phase != OnePhase.IDLE) return
-        restoreCached()
+        scope.launch { restoreCached() }
     }
 
     // 自动重跑：只在 QuantWarmup Scanning→Ready 的**边沿**触发一次（按 Ready.at 防循环），

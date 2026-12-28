@@ -762,14 +762,22 @@ object PoolReview {
         if (item.expired) {
             return PoolReviewResult(item.secid, ReviewState.EXPIRED, reason = "已过期（${PoolStore.EXPIRE_DAYS} 个交易日没再命中）")
         }
+        val day = com.ceres.data.screen.SnapshotBank.sessionKeyFor(nowMs)
+        val status = com.ceres.data.status.SecurityStatusStore.lookup(item.secid, day)
+        if (status?.blocksTrading == true) {
+            return PoolReviewResult(item.secid, ReviewState.NO_QUOTE, reason = "${status.label}，本轮不下结论")
+        }
         if (quote == null || quote.price <= 0.0 || quote.open <= 0.0 || quote.prevClose <= 0.0 || quote.stale) {
             val why = when {
                 quote == null -> "取不到报价"
                 quote.stale -> "报价是缓存快照（数据源标为不新鲜）"
-                quote.price <= 0.0 -> "停牌或无成交"
+                quote.price <= 0.0 -> "无有效价格"
                 else -> "还没有今开价"
             }
             return PoolReviewResult(item.secid, ReviewState.NO_QUOTE, reason = "$why，本轮不下结论")
+        }
+        if (quote.secid != item.secid || !com.ceres.data.screen.LocalScreen.accepts(quote, day = day)) {
+            return PoolReviewResult(item.secid, ReviewState.NO_QUOTE, reason = "未取得可用于复核的报价，本轮不下结论")
         }
         if (minuteOfDay in 0 until REVIEW_FROM_MINUTE) {
             return PoolReviewResult(item.secid, ReviewState.NO_QUOTE, reason = "还没到 09:25 复核时间（集合竞价未出开盘价）")

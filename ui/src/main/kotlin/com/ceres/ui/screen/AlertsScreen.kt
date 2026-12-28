@@ -43,6 +43,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
@@ -67,6 +68,8 @@ import com.ceres.data.Quote
 import com.ceres.data.SearchHit
 import com.ceres.data.MarketMode
 import com.ceres.data.SearchScope
+import com.ceres.data.status.SecurityStatusStore
+import com.ceres.ui.data.AlertCheck
 import com.ceres.ui.data.SearchPipeline
 import com.ceres.ui.Markets
 import kotlinx.coroutines.delay
@@ -136,8 +139,19 @@ fun AlertsScreen(
     // 同一份陈旧快照（`quotes()` 是热路径）—— 同屏还写着"陈旧价格不参与判定"，于是这块
     // 在需要拒绝脏值的屏幕上，重试拿回的还是脏值（2026-12-11 接线审计）。
     val retryScope = rememberCoroutineScope()
-    val (quotes, quoteError) = rememberAlertQuotes(state, secids, retryTick)
+    val (quotes, quoteError, batch) = rememberAlertQuotes(state, secids, retryTick)
     val byId = remember(quotes) { quotes.associateBy { it.secid } }
+    // 证据变化只更新行标记，切勿因复牌事件重放上一次报价。即使价格相同也按成功轮次重新判定。
+    val revision by SecurityStatusStore.revision.collectAsState()
+    val statusDay = clock().date
+    val evidence = remember(secids, statusDay, revision, batch) {
+        secids.associateWith { id ->
+            SecurityStatusStore.lookup(id, statusDay) to SecurityStatusStore.lookupRisk(id, statusDay)
+        }
+    }
+    val editorQuotes = remember(byId, evidence, statusDay) {
+        byId.filter { (id, q) -> !q.stale && AlertEngine.blockedReason(q, evidence[id]?.first, statusDay) == null }
+    }
 
     // 编辑器的三种打开方式：手动点「新建」/ 空态按钮 / 个股页带过来的目标。
     var editor by remember { mutableStateOf<EditorSeed?>(null) }
@@ -172,9 +186,17 @@ fun AlertsScreen(
     // 编辑器没开着 → 直接摊开；已经开着 → 交给编辑器的换标的通道（同标的不重置、改过要确认）。
     LaunchedEffect(state.pendingAlertTarget) {
         val target = state.pendingAlertTarget ?: return@LaunchedEffect
+        AlertCheck.awaitStatusRestore()
         state.pendingAlertTarget = null
-        // 现价优先取"个股页传来的那一份"，再退本页 byId；两处都没有才是 0（编辑器会提示手填）。
-        val price = target.third.takeIf { it > 0.0 } ?: (byId[target.first]?.price ?: 0.0)
+        // 外部只传了裸价格，不能拿它证明复牌后已经成交。
+        val day = clock().date
+        val status = SecurityStatusStore.lookup(target.first, day)
+        val q = byId[target.first]
+        val price = when {
+            AlertEngine.blockedReason(q, status, day) != null || q?.stale == true -> 0.0
+            q != null -> q.price
+            else -> target.third.takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        }
         val seed = EditorSeed(target.first, target.second, price)
         if (editor == null) editor = seed else pendingEditor = seed
     }
@@ -182,8 +204,9 @@ fun AlertsScreen(
     // 判定：随行情轮询走一圈。命中就把 firedAt 写回（进存储），并提示条数。
     // 用 evaluateEx 而不是 evaluate：需要知道"这轮到底判没判"——整批报价都陈旧时
 
-    LaunchedEffect(quotes) {
+    LaunchedEffect(quotes, batch) {
         if (quotes.isEmpty() || state.alerts.isEmpty()) return@LaunchedEffect
+        AlertCheck.awaitStatusRestore()
         // 时间一律取市场时钟（Asia/Shanghai），不看设备时区：
 
         val now = clock()
@@ -220,7 +243,7 @@ fun AlertsScreen(
                 }
                 Text("预警", fontSize = 26.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp)
                 Spacer(Modifier.weight(1f))
-                TextButton(onClick = { editor = EditorSeed.blank(byId) }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                TextButton(onClick = { editor = EditorSeed.blank(editorQuotes) }, contentPadding = PaddingValues(horizontal = 6.dp)) {
                     Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp), tint = pal.accent)
                     Spacer(Modifier.width(3.dp))
                     Text("新建", style = MaterialTheme.typography.labelLarge, color = pal.accent)
@@ -315,7 +338,7 @@ fun AlertsScreen(
                 if (outcome.skippedTradeless > 0) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "${outcome.skippedTradeless} 只停牌/无法交易，本轮跳过（停牌股不参与判定）",
+                        "${outcome.skippedTradeless} 只不可交易或无有效报价，本轮跳过",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.9f),
                     )
@@ -341,7 +364,7 @@ fun AlertsScreen(
                         "上次判定 ${clockOf(lastJudgedAt)} · ${outcome.judgedQuotes} 只参与判定 · 距今 $age 秒" +
                             (outcome.sessionLabel.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "")
                     } else {
-                        "尚未判定 · 等第一轮行情" +
+                        (if (outcome.skippedTradeless > 0) "尚未判定 · 等待可用报价" else "尚未判定 · 等第一轮行情") +
                             (outcome.sessionLabel.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "")
                     },
                     style = MaterialTheme.typography.labelSmall,
@@ -459,12 +482,14 @@ fun AlertsScreen(
         item { SectionHeader("我的预警") }
 
         if (state.alerts.isEmpty()) {
-            item { EmptyAlerts(onCreate = { editor = EditorSeed.blank(byId) }) }
+            item { EmptyAlerts(onCreate = { editor = EditorSeed.blank(editorQuotes) }) }
         } else {
             items(state.alerts, key = { it.id }) { a ->
                 AlertRow(
                     alert = a,
                     quote = byId[a.secid],
+                    blockedReason = AlertEngine.blockedReason(byId[a.secid], evidence[a.secid]?.first, statusDay),
+                    riskLabel = evidence[a.secid]?.second?.label,
                     onOpen = { state.openSecurity(a.secid, a.name, state.alerts.map { it.secid to it.name }) },
                     onToggle = { on -> state.setAlertEnabled(a.id, on) },
                     onDelete = { state.removeAlert(a.id) },
@@ -501,6 +526,7 @@ fun AlertsScreen(
                 state = state,
                 seed = seed,
                 quotes = quotes,
+                day = statusDay,
                 watchlist = state.watchlist,
                 pendingTarget = pendingEditor,
                 onPendingResolved = { switchToPending ->
@@ -527,7 +553,7 @@ fun AlertsScreen(
 
 
 @Composable
-private fun rememberAlertQuotes(state: AppState, secids: List<String>, tick: Int): Pair<List<Quote>, String?> {
+private fun rememberAlertQuotes(state: AppState, secids: List<String>, tick: Int): Triple<List<Quote>, String?, Int> {
     val key = secids.joinToString(",")
     val period = DisplayPrefs.quoteRefreshSeconds.coerceAtLeast(5)
 
@@ -535,9 +561,12 @@ private fun rememberAlertQuotes(state: AppState, secids: List<String>, tick: Int
     // 预警是跨市场的，判定「现在能不能判价」统一用 A 股时钟（同花顺/通达信也是这么做的：
     // 提醒挂在自选上，不跟着列表里哪只票走），所以这里显式传 CN，不是漏参。
     var quotes by remember(key) { mutableStateOf(emptyList<Quote>()) }
+    var batch by remember(key) { mutableIntStateOf(0) }
     var error by remember(key) { mutableStateOf<String?>(null) }
     LaunchedEffect(key, period, state.repo, tick) {
         var first = true
+        val checkStatus = secids.any { MarketMode.of(it) == MarketMode.CN }
+        var nextCheck = 0L
         while (true) {
             val st = com.ceres.data.clock.MarketClock.sessionState()
             val eff = com.ceres.ui.component.PollPolicy.effectivePeriod(period, st, com.ceres.data.perf.DayPolicy.Dataset.QUOTES)
@@ -550,9 +579,15 @@ private fun rememberAlertQuotes(state: AppState, secids: List<String>, tick: Int
                 quotes = emptyList()
                 error = null
             } else {
+                val now = System.nanoTime()
+                if (checkStatus && (nextCheck == 0L || now - nextCheck >= 0L)) {
+                    AlertCheck.requestStatusRefresh()
+                    nextCheck = now + 30_000_000_000L
+                }
                 when (val r = withContext(Dispatchers.IO) { state.repo.quotes(secids) }) {
                     is com.ceres.data.Result.Ok -> {
                         quotes = r.value
+                        batch++
                         error = null
                     }
                     is com.ceres.data.Result.Err -> error = r.message
@@ -561,7 +596,7 @@ private fun rememberAlertQuotes(state: AppState, secids: List<String>, tick: Int
             delay(com.ceres.ui.component.PollPolicy.waitMs(eff, st))
         }
     }
-    return quotes to error
+    return Triple(quotes, error, batch)
 }
 
 // ─────────────────────────────────────────────────────────── 行 / 空态
@@ -570,6 +605,8 @@ private fun rememberAlertQuotes(state: AppState, secids: List<String>, tick: Int
 private fun AlertRow(
     alert: PriceAlert,
     quote: Quote?,
+    blockedReason: String?,
+    riskLabel: String?,
     onToggle: (Boolean) -> Unit,
     onDelete: () -> Unit,
     onRearm: () -> Unit,
@@ -616,9 +653,7 @@ private fun AlertRow(
 
                     // 当成现价（Quote.stale 的注释里写死了这条 UI 规矩）。
                     // 只用数据层给的 stale：UI 不再自己判"多旧算旧"（阈值属于数据口径）。
-                    // 停牌/无报价排在 stale 之前：这类票不是"数据旧"，是"今天不能交易"，
-
-                    quote != null && (quote.suspended || quote.price <= 0.0) -> "停牌 / 无法交易 · 不判定"
+                    blockedReason != null -> "$blockedReason · 不判定"
                     quote != null && quote.stale ->
                         "旧价 ${formatPrice(quote.price)}" + (if (quote.quoteAt > 0) " · ${clockOf(quote.quoteAt)}" else "")
                     // 非价格类预警必须把它正在盯的那个量印出来（2026-12-18 qshot-b）：
@@ -632,6 +667,7 @@ private fun AlertRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
                 )
             }
+            if (riskLabel != null) Text(riskLabel, style = MaterialTheme.typography.labelSmall, color = pal.accent)
         }
         if (alert.fired) {
             TextButton(onClick = onRearm, contentPadding = PaddingValues(horizontal = 6.dp)) {
@@ -728,6 +764,7 @@ internal fun AlertEditor(
      * 处置口径见 [retargetDecision]：同标的不重置、没改过直接切、改过先确认。
      */
     pendingTarget: EditorSeed? = null,
+    day: String = MarketClock.now().date,
     /** 处置回调：true = 按新标的重建编辑状态；false = 保留当前编辑（请求作废）。 */
     onPendingResolved: (Boolean) -> Unit = {},
     onDismiss: () -> Unit,
@@ -793,11 +830,21 @@ internal fun AlertEditor(
     }
     // seed 的价可能是 0（从个股页进来时行情还没到，或预览首帧 quotes 为空）。
 
-    val seedPrice = resolved?.let { byId[it.first]?.price }?.takeIf { it > 0 } ?: seed.price
-    LaunchedEffect(seedPrice, touched) {
-        if (!touched && thresholdText.isEmpty() && seedPrice > 0) {
-            thresholdText = fmt2(seedPrice * 1.02)
+    val revision by SecurityStatusStore.revision.collectAsState()
+    val seedPrice = remember(resolved, byId, seed, day, revision) {
+        val id = resolved?.first ?: return@remember 0.0
+        val q = byId[id]
+        val status = SecurityStatusStore.lookup(id, day)
+        when {
+            AlertEngine.blockedReason(q, status, day) != null || q?.stale == true -> 0.0
+            q != null -> q.price
+            id == seed.secid -> seed.price
+            else -> 0.0
         }
+    }
+    LaunchedEffect(seedPrice, touched) {
+        if (!touched && seedPrice <= 0) thresholdText = ""
+        else if (!touched && thresholdText.isEmpty()) thresholdText = fmt2(seedPrice * 1.02)
     }
     // 300ms 防抖：拼音连打时中间态不该各发一次请求（SearchPipeline 的同一常量，
     // 搜索页与这里必须一致，否则"搜索页一下就出、预警页还在转"）。

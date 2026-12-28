@@ -76,12 +76,14 @@ object LocalDbFormat {
     private val DATE_CACHE = java.util.concurrent.ConcurrentHashMap<Int, String>()
 
     fun dayOf(date: String): Int {
-        if (date.length < 10) return -1
+        if (date.length < 10 || date[4] != '-' || date[7] != '-') return -1
         return try {
             val y = date.substring(0, 4).toInt()
             val m = date.substring(5, 7).toInt()
             val d = date.substring(8, 10).toInt()
-            daysFromCivil(y, m, d) - EPOCH_DAY
+            if (y !in 1900..2200 || m !in 1..12 || d !in 1..31) return -1
+            val day = daysFromCivil(y, m, d) - EPOCH_DAY
+            if (date.startsWith(dateOf(day))) day else -1
         } catch (t: Throwable) {
             -1
         }

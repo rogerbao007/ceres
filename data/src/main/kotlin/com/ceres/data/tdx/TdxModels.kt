@@ -224,7 +224,7 @@ enum class TdxKind(val label: String) {
                 if (p3 == "158" || p3 == "159") return ETF
                 if (p3 == "150" || p3 == "184" || (p3 >= "160" && p3 <= "167")) return LOF
                 if (p3 == "000" || p3 == "001" || p3 == "002" || p3 == "003" || p3 == "004" ||
-                    p3 == "300" || p3 == "301"
+                    p3 == "300" || p3 == "301" || p3 == "302"
                 ) {
                     return STOCK
                 }

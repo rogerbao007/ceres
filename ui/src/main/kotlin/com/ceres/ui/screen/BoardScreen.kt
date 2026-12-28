@@ -139,11 +139,11 @@ fun BoardScreen(state: AppState, code: String, name: String) {
                 if (loaded) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
                     val ups = rows.count { it.isUp }
-                    // 无价（集合竞价前/停牌）不算跌 —— 只有有价的才计跌，其余落进"平（含停牌）"
+                    // 无价不算跌，也不凭无价断言停牌。
                     val downs = rows.count { it.hasPrice && !it.isUp && !it.isFlat }
                     // r7c-04：「19 涨 14 跌」对着「成分股 40 只」不闭合，差的那几只既没涨也没跌
                     // （平盘 / 停牌 / 该行没取到）。以前这两格都不计数，读者只能猜"剩下 7 只去哪了"——
-                    // 页面自己造出来的不闭合，就得由页面补上（含停牌写在括号里，因为停牌 ≠ 平盘）。
+                    // 页面自己造出来的不闭合，就得由页面补上。
                     val flats = (rows.size - ups - downs).coerceAtLeast(0)
                     // 卡片底走 `OsCard`：页面自己 `.background(...)` 造卡会把材质三档（玻璃/发丝线）关掉，
                     // 这两格是全页仅有的例外，改成组件后与成分股卡、相关基金卡同一套材质。
@@ -182,7 +182,7 @@ fun BoardScreen(state: AppState, code: String, name: String) {
                                     )
                                     Spacer(Modifier.width(2.dp))
                                     Text(
-                                        "平（含停牌）",
+                                        "平或未知",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )

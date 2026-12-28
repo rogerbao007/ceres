@@ -4,11 +4,19 @@ import com.ceres.data.Result
 import com.ceres.data.local.BarsGate
 import com.ceres.data.clock.MarketClock
 import com.ceres.data.diag.RuntimeLog
+import com.ceres.data.status.SecurityStatusProvider
+import com.ceres.data.status.SecurityStatusStore
 import com.ceres.data.tdx.TdxBarFetcher
 import com.ceres.data.tdx.TdxClient
 import com.ceres.data.tdx.TdxKind
 import com.ceres.data.tdx.TdxRepository
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -33,63 +41,53 @@ data class LocalDbStats(
     val builtAtMs: Long? = null,
     /** 读不到的原因（库还没建 / 目录不可写 / 索引坏了）。 */
     val reason: String? = null,
+    val universe: Int? = null,
+    val current: Int? = null,
+    val targetDay: String? = null,
+    val maintaining: Boolean = false,
+    val maintenanceNote: String? = null,
+    /** 同一目标日已核验的缺口。未轮到的票不算失败或未知。 */
+    val exempt: Int? = null,
+    val failed: Int? = null,
+    val unknown: Int? = null,
 ) {
     val built: Boolean get() = codes > 0
 }
 
-/**
- * 读索引得到「已建库 X 只 · Y MB」。同步、纯读，首帧就能算。
- *
- * 只数**汇总数据集**（条目最多的那个）：一个库里可能有 5 年档和 1 年档两份并存的残留，
- * 把两份相加会给出「11240 只」这种不可能的数字。
- */
+/** 索引真数：只计原始日线 A 股；当前覆盖是与最近一次完整代码表的交集。 */
 fun readLocalDbStats(db: LocalDb?): LocalDbStats {
-    if (db == null) return LocalDbStats(reason = "未启用本地库")
+    if (db?.dir == null) return LocalDbStats(reason = "未启用本地库")
     return try {
-        val ids = db.datasetIds()
-        if (ids.isEmpty()) return LocalDbStats(reason = "尚未建立")
-        // 日线数据集是**按市场拆的**（`bars-day-0-raw` 深 / `1-raw` 沪 / `2-raw` 北），
-        // 不是按档位拆的。旧实现"只取条目最多的那个数据集"，于是设置页把 5221 只显示成
-
-        // 现在对 `bars-day-*` 一律**跨市场求和**；非日线数据集（财务快照等）仍取最大的那份，
-        // 避免"1 年档 + 5 年档"并存时被加出 11240 只这种不可能的数字。
-        var barsCodes = 0
-        var barsLast = 0
-        var barsBytes = 0L
-        var best: LocalDbStats? = null
-        for (id in ids) {
-            val dsDir = db.datasetDir(id) ?: continue
-            val idx = LocalDbIndex.load(File(dsDir, "index.bin"), id) ?: continue
-            if (idx.entries.isEmpty()) continue
-            val last = idx.lastDayOverall().takeIf { it > 0 }?.let { LocalDbFormat.dateOf(it).ifEmpty { null } }
-            val cand = LocalDbStats(
-                dataset = id,
-                codes = idx.entries.size,
-                bytes = db.usedBytes(),
-                lastDay = last,
-                builtAtMs = null,
-            )
-            if (id.startsWith("bars-day")) {
-                barsCodes += cand.codes
-                barsBytes += cand.bytes
-                val l = last?.let { LocalDbFormat.dayOf(it) } ?: 0
-                if (l > barsLast) barsLast = l
+        val state = MaintenanceState(db)
+        val universe = state.universe()
+        val target = settledDate()
+        val day = LocalDbFormat.dayOf(target)
+        val entries = db.dailyEntries().filter { (id, e) -> e.lastDay <= day && (universe == null || id in universe) }
+        val checks = state.gaps(target)
+        var exempt = 0
+        var failed = 0
+        var unknown = 0
+        for (id in universe.orEmpty()) {
+            val e = entries[id]
+            when {
+                checks.failed(id) -> failed++
+                e?.lastDay == day -> continue
+                checks.exempt(id, e) -> exempt++
+                checks.observed(id, e) -> unknown++
             }
-            if (best == null || cand.codes > best.codes) best = cand
         }
-        val pick = best ?: return LocalDbStats(reason = "尚未建立")
-        if (barsCodes > 0) {
-            // dataset 写"本地日线"，UI 只把它当标签；只数与"最新一根"是所有市场的合计
-            LocalDbStats(
-                dataset = "bars-day-all-raw",
-                codes = barsCodes,
-                bytes = pick.bytes,
-                lastDay = barsLast.takeIf { it > 0 }?.let { LocalDbFormat.dateOf(it).ifEmpty { null } },
-                builtAtMs = pick.builtAtMs,
-            )
-        } else pick
-    } catch (t: Throwable) {
-        LocalDbStats(reason = "读索引失败：${t.message ?: t::class.simpleName}")
+        LocalDbStats(
+            dataset = if (entries.isEmpty()) null else "bars-day-all-raw",
+            codes = entries.size, bytes = db.usedBytes(),
+            lastDay = entries.values.maxOfOrNull { it.lastDay }?.let(LocalDbFormat::dateOf),
+            reason = if (entries.isEmpty()) "尚未建立" else null,
+            universe = universe?.size,
+            current = universe?.let { entries.values.count { it.lastDay == day } },
+            targetDay = target, maintenanceNote = state.note(),
+            exempt = universe?.let { exempt }, failed = universe?.let { failed }, unknown = universe?.let { unknown },
+        )
+    } catch (e: Exception) {
+        LocalDbStats(reason = "读索引失败：${e.message ?: e::class.simpleName}")
     }
 }
 
@@ -123,8 +121,14 @@ class LocalDbService(
     private val ratePerSec: Double = LocalDbBuilder.DEFAULT_RATE_PER_SEC,
     /** 一批多少只（批成功才算进度；中途被杀最多丢当前这一批）。 */
     private val batchSize: Int = LocalDbBuilder.DEFAULT_BATCH_SIZE,
+    /** 离线验收可注入代码表及 raw 源；生产不注入。 */
+    private val source: Source? = null,
 ) {
 
+    class Source(val decimals: Map<String, Int>, val fetcher: LocalDbBuilder.BarFetcher)
+    private val access = dbAccess(root)
+    @Volatile private var maintaining = false
+    @Volatile private var note: String? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     @Volatile
@@ -140,6 +144,9 @@ class LocalDbService(
     /** 最近一次跑完的结果（手动取消时 `cancelled == true`）。 */
     @Volatile
     var lastResult: LocalDbBuilder.BuildResult? = null
+        private set
+
+    @Volatile var lastSliceResult: LocalDbBuilder.BuildResult? = null
         private set
 
     /** 最近一次失败的原因（代码表拉不到 / 建库中断 / 目录不可用）。null = 没有失败。 */
@@ -164,7 +171,58 @@ class LocalDbService(
     }
 
     /** 现状（索引真数）。同步、纯读，首帧就能算。 */
-    fun stats(): LocalDbStats = readLocalDbStats(root?.let { LocalDb(it) })
+    fun stats(): LocalDbStats {
+        val stats = readLocalDbStats(root?.let { LocalDb(it) })
+        return stats.copy(maintaining = maintaining, maintenanceNote = note ?: stats.maintenanceNote)
+    }
+
+    suspend fun installSeed(block: () -> Unit) = withContext(Dispatchers.IO) {
+        val db = LocalDb(requireNotNull(root))
+        access.writer.withLock {
+            access.matrix.withLock {
+                try { block() } finally { synchronized(access) { access.generation++ } }
+                rebuildIfNeeded(db, false)
+            }
+        }
+        Unit
+    }
+
+    /** 自动维护绑定调用方 Job，不借用手动任务 scope。分片到时返回 false，外部取消原样传播。 */
+    suspend fun maintain(years: Int): Boolean = maintainIf(years) { true }
+
+    internal suspend fun maintainIf(years: Int, enabled: () -> Boolean): Boolean =
+        maintainSlice(years, enabled) == MaintenanceOutcome.DONE
+
+    suspend fun maintainSlice(years: Int, enabled: () -> Boolean = { true }): MaintenanceOutcome =
+        runSlice(years, 360_000L, enabled)
+
+    internal suspend fun runSlice(years: Int, budgetMs: Long, enabled: () -> Boolean): MaintenanceOutcome = withContext(Dispatchers.IO) {
+        if (unavailableReason() != null || !access.writer.tryLock()) return@withContext MaintenanceOutcome.RETRY
+        try {
+            lastSliceResult = null
+            if (!enabled()) return@withContext MaintenanceOutcome.DONE
+            synchronized(this@LocalDbService) {
+                if (job?.isActive == true) return@withContext MaintenanceOutcome.RETRY
+                cancelRequested = false
+                maintaining = true
+                note = "正在检查 A 股日线"
+            }
+            try {
+                withTimeoutOrNull(420_000L) { build(null, years, true, {}, budgetMs, enabled) } ?: MaintenanceOutcome.RETRY
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                note = "维护中断，等待重试：${e.message}"
+                runCatching { MaintenanceState(LocalDb(root)).note(note.orEmpty()) }
+                RuntimeLog.warn("LOCALDB", note.orEmpty())
+                MaintenanceOutcome.RETRY
+            } finally {
+                builder = null
+                maintaining = false
+                note = null
+            }
+        } finally { access.writer.unlock() }
+    }
 
 
     fun barsFor(secids: List<String>): Map<String, LocalDb.ReadResult> {
@@ -202,12 +260,17 @@ class LocalDbService(
     fun startFor(secids: List<String>, years: Int, onProgress: (LocalDbBuilder.Progress) -> Unit = {}): Job =
         launchBuild(secids = secids, years = years, onProgress = onProgress)
 
+    @Synchronized
     private fun launchBuild(
         secids: List<String>?,
         years: Int,
         onProgress: (LocalDbBuilder.Progress) -> Unit,
     ): Job {
         job?.takeIf { it.isActive }?.let { return it }
+        if (maintaining) {
+            lastError = "自动维护中，请先停止"
+            return scope.launch {}
+        }
         val bad = unavailableReason()
         if (bad != null) {
             lastError = bad
@@ -217,131 +280,191 @@ class LocalDbService(
         lastResult = null
         planned = 0
         cancelRequested = false
-        val j = scope.launch {
-            val tdx = TdxClient(timeoutMs = timeoutMs)
+        val j = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                // 代码表：拿 secid（建库器入参）与 decimal（写盘定长，错了价格差 10 倍）。
-                // 磁盘缓存挂在库根下：同一台机器第二次只剩几十毫秒。
-                val codesRepo = TdxRepository(client = tdx, codeCacheDir = root?.let { File(it, "codes") })
-                val all = when (val res = codesRepo.codes()) {
-                    is Result.Ok -> res.value
-                    is Result.Err -> {
-                        lastError = "代码表拉取失败：${res.message}"
-                        return@launch
-                    }
-                }
-                val decimals = HashMap<String, Int>(all.size)
-                for (c in all) decimals[c.code] = c.decimal
-                val targets = secids ?: all.filter { it.kind == TdxKind.STOCK }.map { it.secid }
-                if (targets.isEmpty()) {
-                    lastError = "代码表里没有 A 股标的"
-                    return@launch
-                }
-                val b = LocalDbBuilder(
-                    db = LocalDb(root!!),
-                    fetcher = TdxBarFetcher(tdx, decimals = { decimals[it] ?: 2 }),
-                    logFile = root.let { File(it, "build.log") },
-                    ratePerSec = ratePerSec,
-                    batchSize = batchSize,
-                    decimalOf = { decimals[it] ?: 2 },
-                )
-                builder = b
-                if (cancelRequested) b.cancel()
-                planned = targets.size
-
-
-                //
-                // 建库器内部已经会"减半 + 静默 + 试探提速"；这里负责**它自愈不了的那一档**：
-                // 连续失败到最低速仍然被拒时，`run()` 会带着 `abortedReason` 与 `remaining` 退出。
-
-
-                //
-                // 为什么退避要递增：被限流后立刻重试等于继续撞；30s→60s→120s 是"给对方喘息"的节奏。
-                // 为什么每一轮都重建 builder：`LocalDbBuilder` 内部的 `rateNow` 会停在最低速，
-                // 下一轮应当从原速率重新试探（否则一旦降到底就永远回不去）。
-                var pending = targets
-                var round = 0
-                // 多轮累计（续跑轮只看得到自己那一截，界面要的是全局进度）
-                var accSkip = 0
-                var accFetch = 0
-                var accBars = 0
-                var accBytesDelta = 0L
-                while (true) {
-                    val builderImpl: LocalDbBuilder
-                    if (round == 0) {
-                        builderImpl = b
-                    } else {
-                        builderImpl = LocalDbBuilder(
-                            db = LocalDb(root!!),
-                            fetcher = TdxBarFetcher(tdx, decimals = { decimals[it] ?: 2 }),
-                            logFile = root.let { File(it, "build.log") },
-                            ratePerSec = ratePerSec,
-                            batchSize = batchSize,
-                            decimalOf = { decimals[it] ?: 2 },
-                        )
-                        builder = builderImpl
-                        if (cancelRequested) builderImpl.cancel()
-                    }
-                    val r = builderImpl.run(secids = pending, years = years, onProgress = onProgress)
-                    accSkip += r.skipped
-                    accFetch += r.fetched
-                    accBars += r.barsWritten
-                    accBytesDelta += r.bytesDelta
-                    // Result 是"这一轮"的数；对外报**累计口径**（续跑轮的 total 只是 remaining，
-                     // 直接摆给界面会变成"总目标从 5585 掉到 300"那种看不懂的跳变）。
-                    lastResult = r.copy(
-                        total = targets.size,
-                        skipped = accSkip,
-                        fetched = accFetch,
-                        barsWritten = accBars,
-                        bytesDelta = accBytesDelta,
-                    )
-                    val rest = r.remaining
-                    if (rest.isEmpty() || r.abortedReason == null || cancelRequested) break
-                    if (round >= MAX_AUTO_RETRIES) {
-                        lastError = r.abortedReason + "（已自动重试 $round 轮仍未通过，稍后请手动重试）"
-                        break
-                    }
-                    round++
-                    val waitMs = AUTO_RETRY_BASE_MS * (1L shl (round - 1))
-                    RuntimeLog.warn(
-                        "LOCALDB",
-                        "撞墙中止，${waitMs / 1000}s 后自动续跑第 $round 轮（剩 ${rest.size} 只）：${r.abortedReason}",
-                    )
-                    delay(waitMs)
-                    if (cancelRequested) break
-                    pending = rest
-                }
-                // 建完库顺手把派生矩阵算出来（2026-12-02）。
-                //
-                // 为什么必须挂在这里：`DerivedMatrix.buildMatrix` 原先**只有探针调**，
-                // 于是真机上量化页的派生轴（5 日涨幅 / 距 60 日高 / MA 距离 / MA20 斜率）
-                // 永远拿到 `Err("还没有算过派生矩阵（先调 buildMatrix）")`，界面上翻成
-
-                // 三条派生轴条件（strict-ultra / strict-trend / trend-observation）因此**从没生效过**。
-                //
-                // 只在**没有取消**且确实写进东西时算：取消的库是半截的，算出来也不可信。
-                val res = lastResult
-                if (res != null && !res.cancelled && res.barsWritten > 0) {
-                    val t0 = System.currentTimeMillis()
-                    val built = DerivedMatrix.buildMatrix(LocalDb(root!!), MarketClock.todayKey())
-                    when (built) {
-                        is Result.Ok -> RuntimeLog.event(
-                            kind = RuntimeLog.Kind.CACHE, api = "derived-matrix",
-                            detail = built.value.line(), ms = System.currentTimeMillis() - t0, ok = true,
-                        )
-                        is Result.Err -> RuntimeLog.warn("derived-matrix", "建库后算派生矩阵失败：${built.message}")
-                    }
-                }
-            } catch (t: Throwable) {
-                lastError = "建库中断：${t.message ?: t::class.simpleName}"
-            } finally {
-                builder = null
-                runCatching { tdx.close() }
-            }
+                access.writer.withLock { build(secids, years, false, onProgress) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = "建库中断：${e.message ?: e::class.simpleName}"
+            } finally { builder = null }
         }
         job = j
+        j.start()
         return j
+    }
+
+    private suspend fun build(
+        secids: List<String>?, years: Int, auto: Boolean,
+        progress: (LocalDbBuilder.Progress) -> Unit,
+        budgetMs: Long = 0, enabled: () -> Boolean = { true },
+    ): MaintenanceOutcome {
+        val started = System.nanoTime()
+        val dir = requireNotNull(root)
+        val db = LocalDb(dir)
+        val state = MaintenanceState(db)
+        require(years in 1..5)
+        val client = if (source == null) TdxClient(timeoutMs = timeoutMs, maxConcurrency = LocalDbBuilder.PARALLELISM) else null
+        val repo = client?.let { TdxRepository(client = it, codeCacheDir = File(dir, "codes")) }
+        try {
+            val data = source ?: run {
+                val all = when (val r = requireNotNull(repo).codes()) {
+                    is Result.Ok -> r.value
+                    is Result.Err -> error("代码表拉取失败：${r.message}")
+                }
+                val stocks = all.filter { it.kind == TdxKind.STOCK }.associate { it.secid to it.decimal }
+                check(stocks.size >= 4500 && (0..2).all { m -> stocks.keys.any { it.startsWith("$m.") } }) {
+                    "沪深北代码表不完整，暂缓建库"
+                }
+                val decimals = all.filter { it.kind == TdxKind.STOCK }.associate { it.code to it.decimal }
+                Source(stocks, TdxBarFetcher(requireNotNull(client), decimals = { decimals[it] ?: 2 }))
+            }
+            currentCoroutineContext().ensureActive()
+            val targets = (secids ?: data.decimals.keys.toList()).distinct()
+            check(targets.isNotEmpty() && targets.all { it in data.decimals }) { "代码表里没有目标 A 股" }
+            val universeChanged = secids == null && state.universe() != targets.toSet()
+            if (universeChanged) state.universe(targets)
+            val clock = MarketClock.now()
+            val target = LocalDbFormat.dateOf(BarsFreshness.expectedSettledDay(clock).day)
+            if (source == null && !cancelRequested && enabled()) withContext(Dispatchers.IO) {
+                try {
+                    SecurityStatusStore.init(dir)
+                    SecurityStatusProvider.refresh(target)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    RuntimeLog.warn("LOCALDB", "证券状态刷新失败，仅使用有效缓存：${e.message}")
+                }
+            }
+            val gaps = state.gaps(target)
+            val checked = state.checked(target, years)
+            val decimals = data.decimals.mapKeys { it.key.substringAfter('.') }
+            if (!auto) planned = targets.size
+            // 仅调整检查顺序，绝不把游标之前的票判作成功；持续失败或未更新的票不能饿死后段。
+            val cursor = if (auto) targets.indexOf(state.resume(target, years)) else -1
+            var pending = if (cursor > 0) targets.drop(cursor) + targets.take(cursor) else targets
+            var count = 0
+            var skipped = 0
+            var fetched = 0
+            var bars = 0
+            var bytes = 0L
+            val failed = mutableListOf<LocalDbBuilder.Failure>()
+            val exempt = mutableListOf<String>()
+            val unknown = mutableListOf<String>()
+            var round = 0
+            var requests = 0
+            var fetchMs = 0L
+            var mergeMs = 0L
+            var writeMs = 0L
+            var throttles = 0
+            val builderStart = System.nanoTime()
+            while (true) {
+                val b = LocalDbBuilder(db, data.fetcher, File(dir, "build.log"), ratePerSec,
+                    batchSize, decimalOf = { decimals[it] ?: 2 }, checked = checked, clock = clock,
+                    stopAfter = { auto && (System.nanoTime() - started >= budgetMs * 1_000_000L || !enabled()) })
+                builder = b
+                if (cancelRequested) b.cancel()
+                var persisted = 0
+                val r = b.run(pending, years) { p ->
+                    val errors = p.failures.mapTo(hashSetOf()) { it.secid }
+                    val missing = p.unknown.toHashSet().apply { addAll(p.exempt) }
+                    var gapsChanged = false
+                    for (id in p.processed) {
+                        val e = db.entryOf("bars-day-${id.substringBefore('.')}-raw", id.substringAfter('.'))
+                        if (id in errors || id in missing) {
+                            gaps.record(id, e, id in errors)
+                            gapsChanged = true
+                        } else {
+                            if (gaps.forget(id) != null) gapsChanged = true
+                            if (e != null && e.lastDay == LocalDbFormat.dayOf(target) &&
+                                e.barCount < years * LocalDbBuilder.BARS_PER_YEAR) checked += "$id:${e.crc}"
+                        }
+                    }
+                    if (gapsChanged) state.gaps(gaps)
+                    val changed = p.fetched > persisted
+                    if (changed && checked.isNotEmpty()) state.checkpoint(target, years, checked)
+                    persisted = p.fetched
+                    if (auto) {
+                        note = "已检查 ${p.done}/${targets.size} 只 · 豁免 ${p.exempt.size} · 未知 ${p.unknown.size} · 失败 ${errors.size}"
+                        if (changed || gapsChanged) state.note("$target 已检查 ${p.done}/${targets.size} 只，等待续建")
+                    } else progress(p.copy(total = targets.size, done = count + p.done, skipped = skipped + p.skipped,
+                        fetched = fetched + p.fetched, failures = failed + p.failures,
+                        exempt = exempt + p.exempt, unknown = unknown + p.unknown))
+                }
+                count += r.done
+                skipped += r.skipped
+                fetched += r.fetched
+                bars += r.barsWritten
+                bytes += r.bytesDelta
+                failed += r.failed
+                exempt += r.exempt
+                unknown += r.unknown
+                requests += r.requests
+                fetchMs += r.fetchMs
+                mergeMs += r.mergeMs
+                writeMs += r.writeMs
+                throttles += r.throttles
+                if (auto) {
+                    lastSliceResult = r
+                    state.resume(target, years, r.remaining.firstOrNull())
+                } else lastResult = r.copy(total = targets.size, done = count, skipped = skipped,
+                    fetched = fetched, failed = failed.toList(), barsWritten = bars, bytesDelta = bytes,
+                    exempt = exempt.toList(), unknown = unknown.toList(),
+                    requests = requests, fetchMs = fetchMs, mergeMs = mergeMs, writeMs = writeMs,
+                    throttles = throttles, elapsedMs = (System.nanoTime() - builderStart) / 1_000_000)
+                if (r.remaining.isEmpty() || r.abortedReason == null || cancelRequested || auto) break
+                if (round >= MAX_AUTO_RETRIES) {
+                    lastError = r.abortedReason + "（重试后仍未完成）"
+                    break
+                }
+                var wait = AUTO_RETRY_BASE_MS * (1L shl round++)
+                while (wait > 0 && !cancelRequested) { delay(200); wait -= 200 }
+                if (cancelRequested) break
+                pending = r.remaining
+            }
+            if (cancelRequested || !enabled()) return MaintenanceOutcome.RETRY
+            val slice = lastSliceResult
+            if (auto && slice != null && slice.remaining.isNotEmpty()) {
+                // 矩阵按整轮构建；软截止后不再挤占下一片，索引时间戳会触发补算。
+                return if (bars > 0 && failed.isEmpty() && !slice.cancelled && slice.abortedReason == null)
+                    MaintenanceOutcome.MORE else MaintenanceOutcome.RETRY
+            }
+            val matrixOk = access.matrix.withLock { rebuildIfNeeded(db, bars > 0 || universeChanged) }
+            // 长批次期间证据可能过期或更正；提交整轮前按当前索引和定稿日重验。
+            val stillExempt = exempt.all { id ->
+                gaps.exempt(id, db.entryOf("bars-day-${id.substringBefore('.')}-raw", id.substringAfter('.')))
+            }
+            val complete = count == targets.size && matrixOk && failed.isEmpty() && unknown.isEmpty() &&
+                stillExempt && !cancelRequested
+            if (secids == null) {
+                val status = when {
+                    !matrixOk -> "派生矩阵待补算"
+                    failed.isNotEmpty() -> "待续建，取数失败 ${failed.size} 只"
+                    unknown.isNotEmpty() || !stillExempt -> "日线缺口待复核"
+                    !complete -> "待续建"
+                    else -> "已检查 $count 只"
+                }
+                val summary = "$target $status · 缺因子按原价计算"
+                if (state.note() != summary) state.note(summary)
+            }
+            return if (complete) MaintenanceOutcome.DONE else MaintenanceOutcome.RETRY
+        } finally { repo?.close() }
+    }
+
+    private suspend fun rebuildIfNeeded(db: LocalDb, changed: Boolean): Boolean {
+        val date = readLocalDbStats(db).lastDay ?: return true
+        val derived = File(db.dir, "derived/derived.bin")
+        if (!changed && DerivedMatrix.asOfDate(db) == date && db.datasetIds().none {
+                it.endsWith("-raw") && it.startsWith("bars-day-") && File(db.datasetDir(it), "index.bin").lastModified() > derived.lastModified()
+            }) return true
+        if (db.dailyEntries().values.none { it.barCount >= 21 }) return true
+        return when (val result = DerivedMatrix.buildMatrix(db, date)) {
+            is Result.Ok -> true
+            is Result.Err -> {
+                RuntimeLog.warn("derived-matrix", result.message)
+                false
+            }
+        }
     }
 
     /** 请求取消：当前批次跑完并落盘后停（数据侧语义）。没在跑时是空操作。 */
@@ -353,15 +476,14 @@ class LocalDbService(
 
     suspend fun clear(): Result<Long> {
         val root = root ?: return Result.Err("没拿到可写目录（需要宿主注入 filesDir）")
-        val running = job?.takeIf { it.isActive }
-        if (running != null) {
-            // 先请求停在批次边界，再等它落盘结束；等不到就如实拒绝，绝不边写边删
-            cancel()
-            val joined = withTimeoutOrNull(CLEAR_IDLE_TIMEOUT_MS) { running.join() }
-            if (joined == null && running.isActive) {
-                return Result.Err("建库还在跑（已完成 ${lastResult?.done ?: 0}/${planned} 只），先点「停止」再清")
-            }
-        }
+        cancel()
+        return withTimeoutOrNull(CLEAR_IDLE_TIMEOUT_MS) {
+            job?.join()
+            access.writer.withLock { access.matrix.withLock { clearIdle(root) } }
+        } ?: Result.Err("建库还在跑，请稍后再清")
+    }
+
+    private fun clearIdle(root: File): Result<Long> {
         return try {
             val db = LocalDb(root)
             val freed = db.clearAll()
@@ -369,6 +491,7 @@ class LocalDbService(
             // （perf 审计实测：清库后 scanned 仍 5575）。缓存是进程级的，所以必须在这里显式清。
             DerivedMatrix.clearCache()
             lastResult = null
+            lastSliceResult = null
             planned = 0
             lastError = null
             RuntimeLog.event(
@@ -503,7 +626,7 @@ class LocalDbService(
         }
     }
 
-    fun isRunning(): Boolean = job?.isActive == true
+    fun isRunning(): Boolean = maintaining || job?.isActive == true
 
     companion object {
 
@@ -548,9 +671,10 @@ class LocalDbService(
          * 真机入口：`filesDir` 下的子目录（卸载才清）。宿主只提供目录，装配全在这里。
          * **顺带把 root 记进 `boundRoot`** —— 实时腿靠它拿到同一个库。
          */
+        private val services = java.util.concurrent.ConcurrentHashMap<File, LocalDbService>()
         fun fromContextFilesDir(root: File?): LocalDbService {
             bindRoot(root)
-            return LocalDbService(root)
+            return if (root == null) LocalDbService(null) else services.getOrPut(root.absoluteFile.normalize()) { LocalDbService(root) }
         }
     }
 }

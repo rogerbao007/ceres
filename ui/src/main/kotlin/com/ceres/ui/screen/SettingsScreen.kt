@@ -2770,7 +2770,7 @@ private const val LOCALDB_SPEC_TEXT =
 internal fun localDbRateText(rate: Double, throttleCount: Int = 0): String = when {
     rate <= 0.0 -> "速率：未测（第一批跑完才有数）"
     throttleCount > 0 -> "当前 %.1f 只/秒（撞墙后已自动降速 %d 次）".format(rate, throttleCount)
-    else -> "当前 %.1f 只/秒（未撞墙）".format(rate)
+    else -> "当前 %.1f 只/秒".format(rate)
 }
 
 @Composable
@@ -2784,23 +2784,18 @@ private fun LocalDbSection(expanded: Boolean, onToggle: () -> Unit) {
     var confirmClear by remember { mutableStateOf(false) }
     var clearNote by remember { mutableStateOf<String?>(null) }
 
-
-    LaunchedEffect(expanded, statsTick) { if (expanded) host.refreshStats() }
-
+    ObserveLocalDb(host, statsTick)
     val stats = session.stats
     val progress = session.progress
     val result = session.result
     val running = session.running
+    val busy = session.busy
 
     CollapsibleSection(
         title = "本地数据库",
         expanded = expanded,
         onToggle = onToggle,
-        summary = when {
-            running -> "建立中 ${progress?.percent ?: 0}%"
-            stats.built -> "已建库 ${stats.codes} 只 · ${formatBytes(stats.bytes)}"
-            else -> stats.reason ?: "尚未建立"
-        },
+        summary = if (!busy && stats.built) "${session.statusText} · 在库 ${stats.codes} 只" else session.statusText,
         trailing = if (expanded) {
             {
                 Text(
@@ -2816,32 +2811,15 @@ private fun LocalDbSection(expanded: Boolean, onToggle: () -> Unit) {
         } else null,
     ) {
         GroupCard {
-            // ── 概览：只放会变的数（只数 / 体积），读不到就写原因，不写 0 ──
             RowScaffold(
                 icon = Icons.Filled.Storage,
-                // 运行中这两个数来自**索引里已有的**（含上次建的），下方进度是本轮写入 —
-                // 不标来源就变成「已建 4126 只」与「进度 2248/5620」同屏互否（UI 审计 UI-B-091）。
-                title = if (running) "已建库（含上次）" else "已建库",
-                subtitle = when {
-                    stats.built -> listOfNotNull(
-                        stats.dataset,
-                        stats.lastDay?.let { "最新 $it" },
-                        "本轮进度见下".takeIf { running },
-                    ).joinToString(" · ")
-                    else -> "还没有离线 K 线；建好之后断网也能看日线"
+                title = "A 股日线 · ${session.statusText}",
+                subtitle = buildString {
+                    append(session.coverageText(if (busy) "在库（含上次）" else "在库"))
+                    append(if (session.autoEnabled) "\n自动维护仅用非计费网络" else "\n手动开始后恢复自动维护")
                 },
                 tint = Color(0xFF3B82F6),
-                trailing = {
-                    Text(
-                        if (stats.built) "${stats.codes} 只 · ${formatBytes(stats.bytes)}"
-                        else (stats.reason ?: "尚未建立"),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (stats.built) MaterialTheme.colorScheme.onSurface
-                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontWeight = if (stats.built) FontWeight.SemiBold else FontWeight.Normal,
-                        maxLines = 1,
-                    )
-                },
+                trailing = null,
             )
             Hairline()
             InfoRow(
@@ -2851,7 +2829,7 @@ private fun LocalDbSection(expanded: Boolean, onToggle: () -> Unit) {
                 tint = Color(0xFF8B5CF6),
             )
             Hairline()
-            // ── 档位：跑起来之后置灰不给改（改了就是换数据集，续传判据全废）──
+            // 处理和收尾期间不允许切换档位。
             InlineChoiceRow(
                 icon = Icons.Filled.DateRange,
                 title = "建库档位",
@@ -2859,114 +2837,67 @@ private fun LocalDbSection(expanded: Boolean, onToggle: () -> Unit) {
                 selected = DisplayPrefs.localDbYears,
                 label = { y -> LocalDbYearsOptions.first { it.first == y }.second },
                 tint = Color(0xFF14B8A6),
-                enabled = !running,
+                enabled = !busy,
                 onSelect = {
                     DisplayPrefs.localDbYears = it
                     DisplayPrefs.save()
                 },
             )
-            if (running) {
-                // 禁用态原本只靠底色，几乎分不出"已选"和"不可点"（UI 审计 UI-B-101）：
-                // ①透明度抬到 0.6（还是明显灰），②把**当前档位写进提示**，靠文字而不是亮度表达状态。
-                val curLabel = LocalDbYearsOptions.firstOrNull { it.first == DisplayPrefs.localDbYears }?.second ?: "—"
-                DisabledHint(
-                    "运行中不可改档位（当前 ${'$'}curLabel${'$'}）" +
-                        "：1 年与 5 年是两个数据集，中途换等于本轮白跑。",
-                )
-            }
+            if (busy) DisabledHint("运行中不可改档位（当前 ${DisplayPrefs.localDbYears} 年）")
             Hairline()
-            // ── 动作 ──
-            val bad = host.unavailableReason()
-            if (running) {
-                ActionRow(
+            val bad = remember(host, statsTick, session.attempt) { host.unavailableReason() }
+            when {
+                session.clearing -> DisabledHint("正在清空本地库…")
+                session.cancelRequested -> DisabledHint("已请求取消，等待当前批次收尾")
+                busy -> ActionRow(
                     icon = Icons.Filled.Stop,
-                    title = "取消",
-                    subtitle = if (session.cancelRequested) "已请求取消：当前批次落盘后停止"
-                    else "当前批次跑完并落盘即停，已建好的部分保留",
+                    title = "取消并暂停自动维护",
+                    subtitle = "保留已写入的数据，手动开始后才会恢复",
                     tint = MaterialTheme.colorScheme.error,
                 ) { host.cancel() }
-            } else {
-                ActionRow(
+                else -> ActionRow(
                     icon = Icons.Filled.PlayArrow,
-                    title = "开始建立",
-
-                    // 不写清就会被当成"和腿表一样只是看看"（lead 裁定：保持现状 + 标注）。
-                    subtitle = bad ?: when {
-                        // 副标题只有一行（约 24 个汉字），所以把"会联网"放最前面：它是这一行最该被看到的信息
-                        session.cancelRequested -> "会联网续建；已建好的部分保留"
-                        stats.built -> "会联网补齐缺失交易日（已存在的不重拉）"
-                        else -> "会联网拉 K 线（只在你点的时候跑）；建好断网也能看"
-                    },
+                    title = if (!session.autoEnabled) "手动开始并恢复自动维护" else if (stats.built) "手动更新" else "开始建立",
+                    subtitle = bad ?: "会联网拉取日线，手动操作可能使用移动流量",
                     tint = if (bad != null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
-                ) { host.start() }
+                ) {
+                    clearNote = null
+                    host.start()
+                }
             }
-            // ── 进度 / 结果 / 失败面 ──
             if (running) {
-                val done = progress?.done ?: 0
-                val total = if ((progress?.total ?: 0) > 0) progress!!.total else session.planned
-                val pct = if (total > 0) done * 100 / total else 0
-                MonoBlock(
-                    buildString {
-                        append("进度 ").append(done).append(" / ").append(total)
-                        append("（").append(pct).append("%）")
-                        append('\n')
-                        append("已写 ").append(formatBytes(progress?.bytes ?: 0L))
-                        progress?.let {
-                            append(" · 跳过 ").append(it.skipped).append(" · 补 ").append(it.fetched)
-                        }
-                        append('\n')
-                        append("ETA ").append(etaText(progress?.etaMs ?: 0L))
-                        append('\n')
-                        // 速率来自 builder 实测（见 LOCALDB_SPEC_TEXT 上方的注释）：不写死 8/s
-                        append(localDbRateText(progress?.ratePerSec ?: 0.0))
-                        val err = progress?.lastError
-                        if (!err.isNullOrBlank()) append('\n').append("末次错误 ").append(err)
-                    },
-                )
+                MonoBlock(if (progress == null || progress.total <= 0) "正在准备，等待首批进度…" else buildString {
+                    append("本轮处理 ${progress.done}/${progress.total} 只（${progress.percent}%）")
+                    append("\n跳过 ${progress.skipped} · 拉取 ${progress.fetched} · 失败 ${progress.failures.size}")
+                    append("\n豁免 ${progress.exempt.size} · 状态未知 ${progress.unknown.size}")
+                    append("\n预计剩余 ${etaText(progress.etaMs)} · ${localDbRateText(progress.ratePerSec)}")
+                })
             } else if (result != null) {
-                val r = result
-                MonoBlock(
-                    buildString {
-                        append(if (r.cancelled) "已取消" else "已完成")
-                        append(" · 共 ").append(r.total).append(" 只")
-                        append(" · 写入 ").append(r.fetched).append(" 只")
-                        append('\n')
-                        append("体积 ").append(formatBytes(r.bytes))
-                        append("（本轮 +").append(formatBytes(r.bytesDelta.coerceAtLeast(0L))).append("）")
-                        append('\n')
-                        append("跳过 ").append(r.skipped).append(" · K 线 ").append(r.barsWritten).append(" 根")
-                        append(" · 耗时 ").append(durationText(r.elapsedMs))
-                        append('\n')
-                        append("结束于 ").append(clockText(session.finishedAtMs))
-                        if (session.stats.built) {
-                            append('\n').append("索引现状 ").append(session.stats.codes).append(" 只 · ")
-                                .append(formatBytes(session.stats.bytes))
-                        }
-                    },
-                )
+                MonoBlock(buildString {
+                    val state = when {
+                        result.abortedReason != null -> "中断"
+                        result.cancelled -> "已取消"
+                        result.done < result.total || session.startError != null -> "未完成"
+                        result.failed.isNotEmpty() -> "部分失败"
+                        result.unknown.isNotEmpty() -> "有待核实缺口"
+                        else -> "处理结束"
+                    }
+                    append("上次手动 · $state · 处理 ${result.done}/${result.total} 只")
+                    append("\n跳过 ${result.skipped} · 拉取 ${result.fetched} · 失败 ${result.failed.size}")
+                    append("\n豁免 ${result.exempt.size} · 状态未知 ${result.unknown.size}")
+                    append("\n写入 ${result.barsWritten} 根 · 耗时 ${durationText(result.elapsedMs)}")
+                    append(" · ${clockText(session.finishedAtMs)} 结束")
+                })
             }
-            // 起跑前的失败（代码表拉不到、目录不可写）与「最近一次错误」是两回事，分开显示。
-            val startError = session.startError
-            val lastError = progress?.lastError
-            if (!startError.isNullOrBlank() || !lastError.isNullOrBlank()) {
-                // 「第 N 次尝试 + 时刻」不是装饰：起跑失败若每次都是同一句原因，屏上逐字不变，
-
+            val error = session.startError ?: result?.abortedReason ?: session.failures.lastOrNull()?.reason ?: progress?.lastError
+            if (!error.isNullOrBlank()) {
                 NoticeBlock(
                     Icons.Filled.Warning,
-                    if (session.attempt > 0)
-                        "开始失败 · 第 ${session.attempt} 次（${clockText(session.lastAttemptAtMs)}）"
-                    else "开始失败",
-                    startError ?: lastError!!,
+                    if (session.attempt > 0) "手动建库提示 · 第 ${session.attempt} 次（${clockText(session.lastAttemptAtMs)}）"
+                    else "手动建库提示",
+                    error,
                     BackupFailColor,
                 )
-                ActionRow(
-                    icon = Icons.Filled.RestartAlt,
-                    title = "重试",
-                    subtitle = if (running)
-                        "正在建立中，不重开批次（已记 ${session.ignoredClicks} 次被忽略的点击）"
-                    else "重新拉代码表并从头开始（已建好的不重拉）",
-                    tint = BackupFailColor,
-                ) { host.start() }
             }
             val failures = session.failures
             if (failures.isNotEmpty()) {
@@ -3000,14 +2931,14 @@ private fun LocalDbSection(expanded: Boolean, onToggle: () -> Unit) {
             // 为什么不能靠「清空缓存」：数据层把 localdb 注册成 Policy.USER（500MB），
 
 
-            if (stats.built) {
+            clearNote?.let { MonoBlock(it) }
+            if ((stats.built || stats.bytes > 0) && !session.clearing) {
                 Hairline()
                 if (host.canClearDatabase) {
                     ActionRow(
                         icon = Icons.Filled.Delete,
                         title = "清空本地库",
-                        subtitle = clearNote
-                            ?: "占用 ${formatBytes(stats.bytes)} · 清掉后首次看图会重新拉 K 线",
+                        subtitle = "占用 ${formatBytes(stats.bytes)} · 清空后暂停自动维护",
                         tint = BackupFailColor,
                     ) { confirmClear = true }
                 } else {
@@ -3029,7 +2960,7 @@ private fun LocalDbSection(expanded: Boolean, onToggle: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "清掉后首次看图要重新联网拉，确认？",
+                            "删除本地数据并暂停自动维护，确认？",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f),
@@ -3054,7 +2985,7 @@ private fun LocalDbSection(expanded: Boolean, onToggle: () -> Unit) {
                                     clearNote = "正在清空…"
                                     host.clearDatabase { outcome ->
                                         clearNote = if (outcome.ok) {
-                                            "已释放 ${formatBytes(outcome.freedBytes)} · 库里已无 K 线"
+                                            "已释放 ${formatBytes(outcome.freedBytes)} · 自动维护已暂停"
                                         } else {
                                             "清空失败：${outcome.message}"
                                         }

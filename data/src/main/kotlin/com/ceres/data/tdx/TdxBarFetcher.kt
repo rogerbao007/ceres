@@ -2,6 +2,7 @@ package com.ceres.data.tdx
 
 import com.ceres.data.Bar
 import com.ceres.data.localdb.LocalDbBuilder
+import kotlinx.coroutines.ensureActive
 
 /**
  * 用 TDX 7709 拉历史 K 线，喂给 `localdb` 的建库器。
@@ -19,9 +20,10 @@ class TdxBarFetcher(
     private val decimals: (String) -> Int = { 2 },
     /** 指数代码用 `indexMode`（每根多 4 字节涨跌家数），否则会解出垃圾。 */
     private val isIndex: (String) -> Boolean = { false },
-) : LocalDbBuilder.BarFetcher {
+) : LocalDbBuilder.PagedBarFetcher {
 
-    override suspend fun fetch(secid: String, code: String, need: Int, adjust: Int, period: Int): List<Bar> {
+    override suspend fun fetchPages(secid: String, code: String, need: Int, adjust: Int, period: Int,
+        beforeSend: (() -> Unit)?): List<Bar> {
         val order = TdxOrder.parse(secid)
             ?: throw IllegalArgumentException("secid 解析失败：$secid")
         val decimal = decimals(code) // 只为下面的 sharesPerHand 判断（转债 decimal=4）
@@ -34,10 +36,10 @@ class TdxBarFetcher(
         var start = 0
         while (out.size < need) {
             val count = (need - out.size).coerceAtMost(BarsFreshnessMaxPerRequest)
-            val payload = client.request(
-                TdxCommand.KLINES,
-                TdxBodies.klines(order.market, order.code, tdxPeriod, param, start, count, adjust),
-            ) { it }
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val body = TdxBodies.klines(order.market, order.code, tdxPeriod, param, start, count, adjust)
+            val payload = if (beforeSend == null) client.request(TdxCommand.KLINES, body) { it }
+                else client.historyPage(body, beforeSend)
             // parseKlines 的 decimal 是从 payload 子头里读的（服务器每根都带），不用我们传；
             // 传进去的只有 indexMode（指数每根多 4 字节）与 sharesPerHand（转债 1 手=10 张）。
             val page = TdxParsers.parseKlines(payload, tdxPeriod, indexMode, sharesPerHand)

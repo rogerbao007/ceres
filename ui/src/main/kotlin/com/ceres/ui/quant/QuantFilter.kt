@@ -74,16 +74,16 @@ data class FilterDraft(
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * 是否是一只可以交易的 A 股。榜单里混着指数("1.000001")、ETF("1.510300") 时，
+ * 实时选股范围（不代表已确认可交易）。榜单里混着指数("1.000001")、ETF("1.510300") 时，
  * 不剔掉就会出现「上证指数 +0.42%」这种假命中。
  */
-fun Quote.isTradableStock(): Boolean {
+fun Quote.isTradableStock(suspension: com.ceres.data.Tri = com.ceres.data.Tri.ANY): Boolean {
     // 品种判据**只有一份**，在数据层 `Units.kindOf`（SecurityKind）里。
     // 这里以前自己写 `code.startsWith("39")` + ETF 前缀 + `1.000001` 特例：既漏了 `0.399006`（创业板指）
     // 这类同类，也和 `screen/MetricsScreen.kt` 的 `isIndexQuote`、`screen/StockScreen.kt:212` 的
     // `isIndexSecid` 各说一套（三项判据三份实现，2026-11-26 lead 裁决收敛到数据层）。
     return com.ceres.data.units.Units.kindOf(secid) == com.ceres.data.units.SecurityKind.STOCK &&
-        !suspended && price > 0.0
+        com.ceres.data.screen.LocalScreen.accepts(this, suspension)
 }
 
 /**
@@ -91,7 +91,7 @@ fun Quote.isTradableStock(): Boolean {
  * 「PE 0~15」从不包含亏损股，否则会选出一堆 *ST。
  */
 fun Quote.matches(f: ScreenFilter): Boolean {
-    if (!isTradableStock()) return false
+    if (!isTradableStock(f.suspended)) return false
     val change = pct
     if (f.minPct != null && change < f.minPct) return false
     if (f.maxPct != null && change > f.maxPct) return false

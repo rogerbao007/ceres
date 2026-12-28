@@ -199,7 +199,7 @@ data class Quote(
         if (c.startsWith("11") || c.startsWith("12") || c.startsWith("13")) return 0.0
         if (head == "2" && (c.startsWith("810") || c.startsWith("821"))) return 0.0
         // 300/301/688/689 先判，注册制板块的 ST 也是 20%
-        if (c.startsWith("300") || c.startsWith("301") ||
+        if (c.startsWith("300") || c.startsWith("301") || c.startsWith("302") ||
             c.startsWith("688") || c.startsWith("689")) return 0.20
         // 北交所 A 股 30%。
         // **head 必须是 0/1/2 三选一**：东财把北交所挂在市场 0（`0.920002`），

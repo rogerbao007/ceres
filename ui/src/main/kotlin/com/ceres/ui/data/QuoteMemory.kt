@@ -29,8 +29,20 @@ class QuoteMemory {
 
 object QuoteBook {
     private val memory = QuoteMemory()
+    // UI 线程，独立于量额合并。只在展示缺口时作为非实时参考，不污染下一帧行情。
+    private val prices = HashMap<String, Double>()
+
+    internal fun notePrice(q: Quote) {
+        if (!q.hasPrice || !q.price.isFinite()) return
+        if (!q.stale || q.secid !in prices) prices[q.secid] = q.price
+    }
+
+    internal fun lastPrice(secid: String): Double? = prices[secid]
 
     fun merge(list: List<Quote>): List<Quote> = memory.merge(list)
 
-    fun clear() = memory.clear()
+    fun clear() {
+        memory.clear()
+        prices.clear()
+    }
 }

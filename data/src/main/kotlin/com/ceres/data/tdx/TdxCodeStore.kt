@@ -101,26 +101,26 @@ internal class TdxCodeStore(private val dir: File) {
                 val count = din.readInt()
                 if (count <= 0 || count > 200_000) return null
                 val out = ArrayList<TdxCode>(count)
-                val kinds = TdxKind.values()
                 val nameBuf = ByteArray(MAX_NAME_BYTES)
                 for (i in 0 until count) {
                     val codeBytes = ByteArray(6)
                     din.readFully(codeBytes)
                     din.readByte() // market 已按整体存，这里跳过
                     val decimal = din.readByte().toInt()
-                    val kindOrd = din.readByte().toInt()
+                    din.readByte() // 兼容旧布局；分类是派生信息，升级后不能沿用旧规则。
                     val n = din.readByte().toInt() and 0xFF
                     if (n > nameBuf.size) return null // 损坏：宁可重新联网
                     din.readFully(nameBuf, 0, n)
                     val prevClose = din.readFloat().toDouble()
+                    val code = String(codeBytes, Charsets.US_ASCII)
                     out.add(
                         TdxCode(
                             market = market,
-                            code = String(codeBytes, Charsets.US_ASCII),
+                            code = code,
                             name = String(nameBuf, 0, n, Charsets.UTF_8),
                             decimal = decimal,
                             prevClose = prevClose,
-                            kind = kinds.getOrElse(kindOrd) { TdxKind.OTHER },
+                            kind = TdxKind.classify(market, code),
                         )
                     )
                 }

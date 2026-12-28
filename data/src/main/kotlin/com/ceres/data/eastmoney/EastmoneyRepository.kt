@@ -2434,7 +2434,7 @@ class EastmoneyRepository(
      * 就会各自往同一个 key 里写不同 payload —— 谁后写谁生效，于是 `scannedFull` 会随调用顺序抖动。
      */
     private suspend fun screenResult(filter: ScreenFilter): Result<ScreenResult> {
-        val key = "screen:" + filter
+        val key = "screen:" + filter + "|" + com.ceres.data.screen.LocalScreen.statusKey()
         // 显式写类型：这里缓存的**不是行情**而是"行情 + 这次取数的口径"（note/scannedFull），
         // 换回 `CacheCodecs.quotes` 就会让 scannedFull 在命中缓存时退化成"从空 notes 推出 true"。
         val codec: com.ceres.data.CacheCodec<ScreenResult> = CacheCodecs.screen
