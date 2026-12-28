@@ -7,7 +7,7 @@
 <p><strong>量化筛选与分析 · 个股页面信息齐全 · 多源资讯</strong><br/>
 Android 原生行情应用（Kotlin + Jetpack Compose）</p>
 
-<p>由维护者与 AI 开发助手 <strong>DeepSeek V4.1flash</strong> 协作开发</p>
+<p>由 <a href="https://github.com/rogerbao007">@rogerbao007</a> 与 AI 开发助手 <strong>DeepSeek V4.1flash</strong> 协作开发</p>
 
 <p>
   <img alt="Android 8.0 及以上" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white" />
@@ -140,7 +140,7 @@ A 股是完整主线；港股 / 美股 / 期货目前是附带基础视图，能
 - **入站许可**：向本仓提交的贡献（代码、文档、图片等）默认按 AGPL-3.0 授权并入本仓，无需另签贡献者协议；你保留自己作品的著作权，但请勿提交你无权授权的第三方素材。
 - **字体**：本项目嵌入四个字重的 [MiSans](https://hyperos.mi.com/font/) 子集。字体权利归原权利人，项目的 AGPL-3.0 许可不涵盖字体；另行使用或再分发前请查阅官方授权。
 - **签名**：仓库不含任何签名文件；debug 包使用 AGP 默认的用户调试签名，仅用于本机自测。对外分发请使用你自己的正式签名，并自行承担签名与合规责任。
-- 开发协作：**维护者 + AI 开发助手 DeepSeek V4.1flash**。
+- 开发协作：**[@rogerbao007](https://github.com/rogerbao007) + AI 开发助手 DeepSeek V4.1flash**。
 - 感谢 Jetpack Compose、Kotlin 与各开源数据接口生态。
 
 <div align="center">
