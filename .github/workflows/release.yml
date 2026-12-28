@@ -122,6 +122,15 @@ jobs:
               raise SystemExit('Review release DSL before building previews')
           path.write_text(source.replace(anchor, anchor + '            applicationIdSuffix = ".preview"\n'))
           PY
+      - name: Use upstream repositories for tags predating CI mirror selection
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('settings.gradle.kts')
+          source = path.read_text()
+          if 'GITHUB_ACTIONS' not in source:
+              path.write_text(''.join(line for line in source.splitlines(True) if not line.strip().startswith('maven("https://maven.aliyun.com/repository/')))
+          PY
       - run: gradle --no-daemon :app:checkLockedGraphs :app:assembleRelease --console=plain
       - id: upload
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
