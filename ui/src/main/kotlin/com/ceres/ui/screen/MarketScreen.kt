@@ -720,10 +720,11 @@ fun MarketScreen(state: AppState) {
             // 「共 N 个」只回答"有多少"，不回答"这是几点的"：磁盘/内存命中旧值时 chip 上
             // 的涨跌幅会冻住而没有任何时间信息（`data-truthfulness-ui` 的"旧≠新"）。
             // 这里把**数据时刻**写进标题，并在陈旧时明说（`boardFreshText` 是纯函数，探针可断言）。
-            SectionHeader("板块 · $boardTotalText" + boardFreshText(boards), trailing = {
+            // 标题只留「板块」：原来的「共 N 个 · 缓存 k/N（最新 HH:mm）」把标题挤满，
+
+            // 改放到副标题那一行（见下方「按成交额（热度）从高到低」）。
+            SectionHeader("板块", trailing = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    staleTagText(boards.count { it.stale }, boards.size)?.let { Tag(it, pal.flat) }
-                    Spacer(Modifier.width(10.dp))
                     Text(
                         "全部 ›",
                         style = MaterialTheme.typography.labelMedium,
@@ -766,7 +767,7 @@ fun MarketScreen(state: AppState) {
             } else {
 
                 Text(
-                    "按成交额（热度）从高到低",
+                    "按成交额（热度）从高到低 · $boardTotalText" + boardFreshText(boards),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
