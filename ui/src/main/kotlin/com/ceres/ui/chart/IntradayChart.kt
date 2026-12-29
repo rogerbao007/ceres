@@ -60,7 +60,7 @@ val DefaultIntradayTicks: List<Pair<Float, String>> = listOf(
  * 调用方一律按 secid 传 `MarketClock.profile(market).sessions`。
  */
 internal val CnSessions: List<IntRange> =
-    listOf(9 * 60 + 30 until 11 * 60 + 30, 13 * 60 until 15 * 60)
+    MarketClock.profile(MarketClock.ClockMarket.CN).sessions
 
 /**
  * 各交易所的分时横轴刻度（位置 0..1 + 文案）。
@@ -966,7 +966,15 @@ internal fun sessionTotal(sessions: List<IntRange>): Int =
     sessions.sumOf { it.last - it.first + 1 }
 
 
-internal val FutNightSession: IntRange = (21 * 60) until (24 * 60 + 2 * 60 + 30)
+    // 期货夜盘（跨零点合成一条连续分钟区间）：从 MarketProfile.nightSessions 派生，不再写死 21:00–02:30。
+    internal val FutNightSession: IntRange = run {
+        val ns = MarketClock.profile(MarketClock.ClockMarket.FUT).nightSessions
+        when {
+            ns.size >= 2 -> ns.first().first until (24 * 60 + ns.last().last + 1)
+            ns.size == 1 -> ns.first()
+            else -> 21 * 60 until (24 * 60 + 2 * 60 + 30)
+        }
+    }
 
 /** 夜盘的虚拟分钟：凌晨 00:00–05:59 抬到 24:00 之后（60 → 1500），其余原样。 */
 internal fun nightMinute(minute: Int): Int = if (minute < 6 * 60) minute + 24 * 60 else minute

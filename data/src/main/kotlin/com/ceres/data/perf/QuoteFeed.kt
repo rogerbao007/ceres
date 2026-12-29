@@ -134,6 +134,13 @@ object QuoteFeed {
         /** 下一次到期时刻（`System.currentTimeMillis()` 口径）。只在 [QuoteFeed] 的锁内读写。 */
         internal var nextDueAt: Long = 0L
 
+        /**
+         * 加入时 lane 里已有别的订阅者：首拍仍然立刻到期，但首拍跑完后把相位对齐到
+         * 已有订阅者的节拍网格（见 [dueOf]）。否则新页面的 nextDueAt 相位会永久错开一轮取数耗时，
+         * 两个页面要同一批票也永远合不到一轮（2026-12-29 QuoteStream 实测稳态 4 次而非 2 次）。
+         */
+        internal var alignAfterFirstRound: Boolean = false
+
         @Volatile
         internal var closed: Boolean = false
 
@@ -337,6 +344,8 @@ object QuoteFeed {
             // 第一次**立刻**到期：页面刚打开就要有数据（与轮询的第一次调用同一语义）。
             // 这不是"加快节拍"——之后每次推进都是 `now + effectivePeriodMs()`，间隔只会 ≥ 订阅者要的。
             sub.nextDueAt = now
+            // 已有别的订阅者在跑这条 lane：首拍立即，但首拍后对齐到它们的相位（下次就能合并）。
+            if (st.subs.keys.any { !it.closed }) sub.alignAfterFirstRound = true
             st.subs[sub] = true
             peakSubscribers = maxOf(peakSubscribers, st.subs.size)
             // 立刻出数：新订阅到期时间是 now，必须把正在睡的 lane 叫醒（否则要等它睡满才轮到我们）。
@@ -472,6 +481,22 @@ object QuoteFeed {
         //  - 被凑进窗口的：`nextDueAt + period`（原相位保持，绝不会更早）；
         //  - 严重迟到（页面刚从后台回来，nextDueAt 早了几分钟）：`nowMs + period`，不补跑、不连发。
         for (sub in ready) sub.nextDueAt = maxOf(nowMs, sub.nextDueAt) + sub.effectivePeriodMs()
+        // 新加入者：首拍已立刻跑过，这里把它的下一次到期对齐到 lane 现有订阅者的相位网格，
+        // 让"两个页面要同一批票"从下一轮起就合成一轮（2026-12-29）。只放慢不加快：
+        // 对齐点必须 ≥ now + period - coalesceMs（相位前移不超过合并窗口本身）。
+        val aligners = ready.filter { it.alignAfterFirstRound }
+        if (aligners.isNotEmpty()) {
+            for (sub in aligners) {
+                sub.alignAfterFirstRound = false
+                val others = s.subs.keys.filter { it !== sub && !it.closed }
+                if (others.isEmpty()) continue
+                val period = sub.effectivePeriodMs()
+                val minAllowed = nowMs + period - coalesceMs
+                var t = others.minOf { it.nextDueAt }
+                while (t < minAllowed) t += period
+                sub.nextDueAt = t
+            }
+        }
         return ready
     }
 

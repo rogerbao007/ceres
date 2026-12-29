@@ -25,6 +25,23 @@ data class MarketPick(val secid: String, val name: String)
  * 每家源自己的符号（腾讯 `hk00700` / `usAAPL`、新浪 `nf_RB0`）由 [GlobalRepository] 翻译，
  * 不往上漏——否则自选、缓存 key、页面路由会被源格式污染。
  */
+/** 时钟市场 → 数据市场（`ClockMarket` 管时段/时区，`MarketMode` 管源与缓存）。 */
+fun com.ceres.data.clock.MarketClock.ClockMarket.toMarketMode(): MarketMode = when (this) {
+    com.ceres.data.clock.MarketClock.ClockMarket.CN -> MarketMode.CN
+    com.ceres.data.clock.MarketClock.ClockMarket.HK -> MarketMode.HK
+    com.ceres.data.clock.MarketClock.ClockMarket.US -> MarketMode.US
+    com.ceres.data.clock.MarketClock.ClockMarket.FUT -> MarketMode.FUT
+}
+
+/** 数据市场 → 时钟市场（[toMarketMode] 的逆）。 */
+fun MarketMode.toClockMarket(): com.ceres.data.clock.MarketClock.ClockMarket =
+    when (this) {
+        MarketMode.CN -> com.ceres.data.clock.MarketClock.ClockMarket.CN
+        MarketMode.HK -> com.ceres.data.clock.MarketClock.ClockMarket.HK
+        MarketMode.US -> com.ceres.data.clock.MarketClock.ClockMarket.US
+        MarketMode.FUT -> com.ceres.data.clock.MarketClock.ClockMarket.FUT
+    }
+
 enum class MarketMode(
     val label: String,
     /** 缓存 key 前缀，避免跨市场串数据（港股 00700 与 A 股 000700 是两个东西）。 */

@@ -313,7 +313,7 @@ data class Bar(
      *
      * 为什么不是每根一个标记：陈旧是**整份**的属性——缓存键 `bars:secid:klt` 不带日期，
      * 昨晚落的 240 根今早原样返回，末根停在昨天。判据是"末根日期 != 该市场的
-     * `MarketClock.sessionTradingDate()`"，命中就把整份标 `stale=true`，同时**后台补**
+     * `MarketClock.dataSourceDay()`"，命中就把整份标 `stale=true`，同时**后台补**
      * （不改成本次调用去重拉全量历史：19 只 × 5 年 ≈ 每天几十 MB）。
      *
      * 语义边界：`stale=true` 只影响显示（图表可以标"截至上一交易日"），**不影响返回 240 根**——
@@ -730,7 +730,7 @@ data class FlowSnapshot(
      * 一致性问题出在**日期**这一维，就必须由日期来回答。
      *
      * 口径（lead 2026-11-26 裁决）：
-     * - `origin=tdx` 填 `MarketClock.sessionTradingDate(now)` —— 盘前（<09:00）它会退到上一个交易日，
+     * - `origin=tdx` 填 `MarketClock.dataSourceDay(now)` —— 盘前（<09:00）它会退到上一个交易日，
      *   正是通达信此刻在给的这份逐笔所属的日子；它**永远不会是未来日期**。
      * - 拿不到就留**空串**，**不许用"今天"兜底**：那会把昨天的快照说成今天的，
      *   消费方（quant `Pools.kt`）按"空或 ≠ 今天 = 无时间戳"判，兜底等于绕过这道闸。

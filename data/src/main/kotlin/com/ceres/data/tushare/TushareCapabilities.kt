@@ -114,7 +114,7 @@ object TushareCapabilities {
         if (t.isEmpty()) {
             return Report(System.currentTimeMillis(), listOf(Cap("token", State.INVALID_TOKEN, 0, "未配置")))
         }
-        val today = MarketClock.sessionTradingDate()
+        val today = MarketClock.dataSourceDay()
         // 登录后**只探 `daily`**：2026-11-23 实测只有它宽松（3 连打全过），其余接口 1 次/小时，
 
         // 第一次真正使用该接口时由 callLive 懒探并写回 caps.json。

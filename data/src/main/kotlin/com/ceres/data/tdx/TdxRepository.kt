@@ -577,6 +577,13 @@ class TdxRepository(
             val localRaw = localRead?.takeIf { it.raw }?.bars
             val localLegacy = localRead?.takeIf { !it.raw }?.bars
                 ?: if (storeRaw && localDb != null) readLocal(legacyDs, order.code, secid)?.bars else null
+            // 2026-12-29 修复：兼容路径（tdx-evidence §10.1「老 -qfq pack 仍可读」）——
+            //  · adjust != NONE 且盘上只有老 `-qfq` pack 时，它本来就是请求口径的复权价，允许作为
+            //    **只读候选**参与 BarsGate 判定与早退原样返回（fromRaw=false，不折第二次）；
+            //  · adjust == NONE（不复权）时绝不能拿老 pack（复权价）冒充原始价；
+            //  · 它绝不进入下面与 fresh raw 的 merge/写回（`local` 仍只取 localRaw）：混两种口径
+            //    会把 raw 包写脏。需要出网时落整份拉，顺带把老 pack 迁移成 `-raw`。
+            val legacyForRead = if (storeRaw && adjust != TdxPeriod.ADJUST_NONE) localLegacy else null
             /**
              * 盘上拿到的价格 → 请求口径（前复权时按因子表折算；其它口径原样）。
              *
@@ -601,6 +608,7 @@ class TdxRepository(
             }
             // 禁止把复权历史与这次取回的原始价拼到一个 raw 包。
             val local = (if (storeRaw) localRaw else localLegacy).orEmpty()
+            val localCandidate = if (local.isNotEmpty()) local else legacyForRead.orEmpty()
             val datasetId = if (storeRaw) rawDs else legacyDs
 
             // 2) 判据统一走 BarsGate（与东财腿、localdb 建库同一套）。
@@ -610,7 +618,7 @@ class TdxRepository(
             val decision = if (localDb != null) {
                 BarsGate.judgeFromLastBar(
                     period = period,
-                    lastBarDate = local.lastOrNull()?.date,
+                    lastBarDate = localCandidate.lastOrNull()?.date,
                     adjust = fetchAdjust,
                     clock = MarketClock.now(),
                     localAdjust = fetchAdjust,
@@ -629,7 +637,7 @@ class TdxRepository(
             // 但它要求"K 线已到定稿日"才判；K 线本身就落后（APPEND）时同样需要补因子，
             // 所以这里再用**同步水位 vs 本地最后一根**校验一遍 —— 两条判据取并集，宁可多补一次因子。
             val settledDay = BarsFreshness.expectedSettledDay(MarketClock.now()).day
-            val localLastDay = local.lastOrNull()?.let { BarsGate.dayOf(it.date) } ?: settledDay
+            val localLastDay = localCandidate.lastOrNull()?.let { BarsGate.dayOf(it.date) } ?: settledDay
             // 只要请求的是**不复权**就不需要因子：此时"因子落后"不该触发任何补因子请求，
             // 否则每次读不复权 K 线都会白打两条（实测第二次调用 +3 请求）。
             // 「本地复权基准日 ≠ 今天」→ 必须重算：只要这张票的因子水位早于本地末根，
@@ -637,13 +645,13 @@ class TdxRepository(
             //   · 原始价口径（localRaw != null）→ 只补因子、K 线 0 请求（下面 3.5 分支）；
             //   · 老 pack（复权价）→ 没法在本地改基准，落到整份重拉。
             // 要求 factorSynced >= 0：因子表里没有这只票时不判"落后"（否则每只没除过权的票都要白跑）。
-            val factorStale = adjust != TdxPeriod.ADJUST_NONE && local.isNotEmpty() &&
+            val factorStale = adjust != TdxPeriod.ADJUST_NONE && localCandidate.isNotEmpty() &&
                 factorSynced >= 0 && factorSynced < localLastDay
             if (RuntimeLog.enabled) {
                 RuntimeLog.event(
                     kind = RuntimeLog.Kind.TDX,
                     api = "bars-gate",
-                    detail = "$secid period=$period local=${local.size}根/${local.lastOrNull()?.date ?: "-"} " +
+                    detail = "$secid period=$period local=${localCandidate.size}根/${localCandidate.lastOrNull()?.date ?: "-"} " +
                         (decision?.let { BarsGate.line(it) } ?: "无本地库") +
                         (lastBarsProblem?.let { " 读不出原因=$it" } ?: ""),
                     ms = 0,
@@ -653,10 +661,10 @@ class TdxRepository(
 
             // 3) 本地已经是最新且够用 → 直接返回，零网络（连代码表都不拉）
             if (decision != null && decision.action == BarsFreshness.Action.UP_TO_DATE &&
-                !factorStale && local.size >= limit
+                !factorStale && localCandidate.size >= limit
             ) {
                 // `fromRaw = localRaw != null`：老 pack 是复权价语义，原样返回（不折第二次）
-                return@ioCall toWanted(local, fromRaw = localRaw != null).takeLast(limit)
+                return@ioCall toWanted(localCandidate, fromRaw = localRaw != null).takeLast(limit)
             }
 
             // 从这里开始要跟服务器说话：白名单 + 代码表（decimal 靠它）现在才需要。
@@ -935,8 +943,12 @@ class TdxRepository(
             )
         }
             }
-            val raw = fetch(TdxPeriod.ADJUST_NONE)
-            val qfq = fetch(TdxPeriod.ADJUST_QFQ)
+            // 2026-12-29 修复：与 ensureFactorsUpTo 同因 —— 盘中当日那根未定稿，raw/qfq 是两次
+            // 独立请求，之间价格一跳 close 就对不上 → AdjFit 判不收敛 → 因子补不上（退回整份拉）。
+            // 因子只对定稿日负责：按定稿日过滤后再校验/拟合/记水位。
+            val settled = settledDate()
+            val raw = fetch(TdxPeriod.ADJUST_NONE).filter { it.date <= settled }
+            val qfq = fetch(TdxPeriod.ADJUST_QFQ).filter { it.date <= settled }
             if (raw.size < 3 || raw.size != qfq.size) return null
             val fit = AdjFit.fit(raw, qfq, AdjFit.detectEvents(raw, qfq))
             if (!fit.ok) {
@@ -947,6 +959,9 @@ class TdxRepository(
             for (e in fit.events) table.upsert(order.code, e.day, e.k, e.b)
             // 记下"对齐到哪根 K 线"：下次判 stale 用这个水位，而不是拿事件日跟今天比
             val lastDay = BarsGate.dayOf(raw.lastOrNull()?.date)
+            // 2026-12-29 修复：逐票水位（tdx-evidence §13.1）—— 有除权的票也要留一行恒等哑事件，
+            // 否则 `lastCheckedDay(code)` 停在除权日 < 本地末根 → factorStale 恒真、每次读都白补因子。
+            if (lastDay > 0 && fit.events.none { it.day == lastDay }) table.upsert(order.code, lastDay, 1.0, 0.0)
             if (lastDay > table.syncedThrough) table.syncedThrough = lastDay
             // 合并"新解出的"与"原有但这段窗口外的"事件：直接以表为准（upsert 已按 code+day 去重）
             db.writeFactors(table)
@@ -1599,7 +1614,7 @@ class TdxRepository(
 
     /** 盘中快照有效期。行情 3 秒一变，但重扫要 4.5 秒 —— 太短等于每次切档都重扫，太长就是旧数。 */
     private val scanSnapshotTtlMs: Long
-        get() = if (MarketClock.now().let { it.isTradeDay && it.minutes in 9 * 60 + 15..15 * 60 + 5 }) {
+        get() = if (MarketClock.isTradingWindow(MarketClock.now())) {
 
             // 于是盘中几乎每次都过期重扫 → 每次筛选都付一遍全量扫描。改成
             // max(20s, 1.5×上次扫描耗时 + 5s)：扫得慢就把有效期跟着放宽，扫得快仍保持 20s 新鲜度。
@@ -2551,13 +2566,12 @@ class TdxRepository(
                 "%02d%02d".format(s.lastSessionMinute / 60, s.lastSessionMinute % 60)
             } else "",
             tradedAmount = s.tradedAmount,
-            // 这份逐笔属于哪个交易日：盘前（<09:00）`sessionTradingDate` 退到上一个交易日，
-            // 正是通达信此刻在给的那一份（隔日 09:20 拿到的就是昨天收盘那份）。
-            // 它永不返回未来日期；真拿不到就不填（空 = 不知道，不许拿"今天"兜底）。
+            // 这份逐笔属于哪个场次日：按 `quoteSessionDate`（集合竞价 09:15 才换场）。
+            // 旧写法用 `dataSourceDay`（09:00 换日）→ 09:00–09:15 会把昨天的逐笔标成今天
+            // （2026-12-28 1-2 / D21 修）。真拿不到就不填（空 = 不知道，不许拿"今天"兜底）。
             tradeDate = runCatching {
-                // `sessionTradingDate` 给的是 `yyyyMMdd`（源参数口径），契约要 `yyyy-MM-dd`：
-                // 这里只插两个连字符，不做任何"猜是今天"的兜底（拿不到就空串）。
-                val ymd = com.ceres.data.clock.MarketClock.sessionTradingDate(
+                // `quoteSessionDate` 给的是 `yyyyMMdd`，契约要 `yyyy-MM-dd`：只插连字符，不做兜底。
+                val ymd = com.ceres.data.clock.MarketClock.quoteSessionDate(
                     com.ceres.data.clock.MarketClock.at(System.currentTimeMillis()),
                 )
                 if (ymd.length == 8) ymd.substring(0, 4) + "-" + ymd.substring(4, 6) + "-" + ymd.substring(6) else ""

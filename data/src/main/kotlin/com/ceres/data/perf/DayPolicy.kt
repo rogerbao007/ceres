@@ -446,6 +446,10 @@ object DayPolicy {
             session != MarketClock.Session.AUCTION_GAP
         ) return userSeconds
         val plan = current().plan(dataset, market) ?: return userSeconds
+        // intervalSec == 0 是「不轮询」（BARS 靠 BarsGate 判增量、SCREEN/BOND 按需），必须原样返回 0：
+        // 旧实现走 `maxOf(intervalSec, 3)` + `coerceAtLeast(floor)` 把 0 抬成 2–3 秒，
+        // 结果 K 线页/条件选股在盘中每 2–3 秒被 UI 轮询一次（2026-12-28 修）。
+        if (plan.intervalSec <= 0) return 0
         val health = current().health[plan.primary]
         val degraded = health == null || health.status != Status.OK
         val floor = if (degraded) DEGRADED_FLOOR_SEC else 1

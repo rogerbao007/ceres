@@ -184,10 +184,16 @@ internal object Tencent {
                         !isHkUs -> tencentVolumeHands(varName, f.getOrNull(8)?.toDoubleOrNull() ?: 0.0)
                         else -> f.getOrNull(8)?.toDoubleOrNull() ?: 0.0
                     },
-                    // 腾讯对"没有涨跌停的标的"（转债、部分 ETF）给 **-1**，不是 0。
+                    // 腾讯对"没有涨跌停的标的"（转债、部分 ETF、A 股指数）给 **-1**，不是 0。
                     // 直接把 -1 透传出去，UI 会显示"跌停价 -1"或按 -1 画线；归一到 0 表示"不判"。
-                    limitUp = (f.getOrNull(47)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
-                    limitDown = (f.getOrNull(48)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
+                    //
+                    // 2026-12-29 修（ContractFuzz 100.SPX 抓出）：港美行**没有涨跌停**，f47/f48 是别的东西
+                    // （实测 usINX price=7418.97，f48=7844.52 是 52 周高；usAAPL f48/f49=52 周高/低；
+
+                    // 以前照 A 股字段位读，把 52 周高当跌停价 → 100.SPX 现价"低于跌停"、UI 画错涨跌停线。
+                    // 港美一律 0（不判涨跌停）。
+                    limitUp = if (isHkUs) 0.0 else (f.getOrNull(47)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
+                    limitDown = if (isHkUs) 0.0 else (f.getOrNull(48)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
                     // 停牌口径：价格缺失，或**盘中一点都没成交**（量额同时为 0）。
                     // 加时段判断是因为盘前所有票的量额都是 0 —— 那时把它们全标成停牌是另一种说谎。
                     suspended = com.ceres.data.Tradeless.ofSessionAware(price, prev, vol, amount),

@@ -30,3 +30,4 @@ data class ChartPoint(
  */
 fun chartPointsOf(points: List<com.ceres.data.TrendPoint>): List<ChartPoint> =
     points.map { ChartPoint(it.price, it.avg, it.volume, it.time) }
+

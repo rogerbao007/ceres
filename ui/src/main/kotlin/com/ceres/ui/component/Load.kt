@@ -11,6 +11,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ceres.data.Result
 import com.ceres.data.clock.MarketClock
 import com.ceres.data.getOrNull
+import com.ceres.data.toMarketMode
 import com.ceres.ui.theme.DisplayPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -44,12 +45,14 @@ object PollPolicy {
         userSeconds: Int,
         st: MarketClock.SessionState,
         dataset: com.ceres.data.perf.DayPolicy.Dataset?,
+        market: MarketClock.ClockMarket = MarketClock.ClockMarket.CN,
     ): Int = withDayPolicy(
         effectivePeriod(userSeconds, st),
         dataset,
         userSeconds,
         st.session,
         st.clock.minutes,
+        market,
     )
 
     private fun withDayPolicy(
@@ -58,12 +61,16 @@ object PollPolicy {
         userSeconds: Int,
         session: MarketClock.Session,
         minutes: Int,
+        market: MarketClock.ClockMarket,
     ): Int {
         if (dataset == null || seconds <= 0 || session != MarketClock.Session.TRADING) return seconds
         val policy = runCatching {
-            com.ceres.data.perf.DayPolicy.refreshSecondsFor(dataset, userSeconds, session, minutes)
+            com.ceres.data.perf.DayPolicy.refreshSecondsFor(
+                dataset, userSeconds, session, minutes, market = market.toMarketMode(),
+            )
         }.getOrNull() ?: return seconds
-        if (policy <= 0) return seconds
+        // 0 = 该数据集「不轮询」（BARS 靠 BarsGate、SCREEN/BOND 按需）——照办，不能当"没意见"回落成 userSeconds。
+        if (policy <= 0) return 0
         return minOf(seconds, policy)
     }
 
@@ -159,7 +166,7 @@ fun <T> rememberData(
             val st = MarketClock.sessionState(market)
             // 变化率反馈（调度引擎 ⑤）：连续若干轮"值没变"就把这条数据集的间隔放长，
 
-            val eff = cadenceAdjusted(PollPolicy.effectivePeriod(period, st, dataset), dataset, market)
+            val eff = cadenceAdjusted(PollPolicy.effectivePeriod(period, st, dataset, market), dataset, market)
             if (eff > 0 || first || missStreak in 1..2) {
                 when (val result = withContext(Dispatchers.IO) { latestBlock() }) {
                     is Result.Ok -> {
@@ -337,7 +344,7 @@ fun <T> rememberDataState(
                 continue
             }
             val st = MarketClock.sessionState(market)
-            val eff = cadenceAdjusted(PollPolicy.effectivePeriod(period, st, dataset), dataset, market)
+            val eff = cadenceAdjusted(PollPolicy.effectivePeriod(period, st, dataset, market), dataset, market)
             if (eff > 0 || first || missStreak in 1..2) {
                 val r = withContext(Dispatchers.IO) { latestBlock() }
                 when (r) {

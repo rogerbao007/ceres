@@ -519,7 +519,7 @@ int ocl_filter(OclSession *s, const float *bounds, int bound_count, int flags,
 }
 
 
-
+ 
 static const char *PANEL_SRC =
 "#define NAN_ as_float(0x7fc00000u)\n"
 "__kernel void panel(__global const float *cls, __global const float *his,\n"

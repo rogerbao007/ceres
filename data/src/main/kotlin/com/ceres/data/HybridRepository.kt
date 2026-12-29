@@ -104,7 +104,7 @@ class HybridRepository(
     private val deltaAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /**
-     * 当前 cursor 是在哪个交易日拿到的（`MarketClock.sessionTradingDate()`，yyyyMMdd）。
+     * 当前 cursor 是在哪个交易日拿到的（`MarketClock.dataSourceDay()`，yyyyMMdd）。
      *
      * 为什么要它（tdx 2026-11-28 的子协议实测，`preview/build/tdx-delta-boundary.txt`）：
      * cursor 是服务端的**全局版本号**，跨日会跳。跨交易日继续回传旧 cursor 不会给错数据
@@ -1582,6 +1582,17 @@ class HybridRepository(
             val got = (extra as? Result.Ok)?.value.orEmpty()
             if (got.isNotEmpty()) {
                 rows = rows + got
+                // 2026-12-29 QuoteOrderProbe 抓出来的账：预算外补洞是**真出网拿到的行**，但这里
+                // 绕过了 run()，于是 lastWin 还停在上一次（或从未有过 → 诊断显示"胜出腿=(无)"）、
+                // deltaAt/lastQuoteById 也没写 → 下一轮增量没有基线，又回到冷启动全量。
+                // 按 run() 同口径记账：胜出腿 = http（补洞走的 HTTP 行情腿），基线时刻与值一起落。
+                val gotAt = System.currentTimeMillis()
+                got.forEach { q ->
+                    lastQuoteById[q.secid] = q
+                    deltaAt[q.secid] = gotAt
+                }
+                lastWin[SourceMatrix.Api.QUOTES] = "http" to gotAt
+                lastMissing = secids.filter { id -> rows.none { it.secid == id } }
                 if (com.ceres.data.diag.RuntimeLog.enabled) {
                     com.ceres.data.diag.RuntimeLog.warn(
                         "quotes",
@@ -1590,7 +1601,10 @@ class HybridRepository(
                 }
             }
         }
-        // 全缺：走到这里还空，就真的是"源一条都没回"（宁可 Err 也不给空 Ok）
+        // 休市跳过了首屏骨架。调度超时、预算外补洞也全缺时，仍允许原有时效内的参考价。
+        if (rows.isEmpty() && !preferQuoteSkeleton()) {
+            rows = (skeletonTry(secids) as? Result.Ok)?.value.orEmpty()
+        }
         if (rows.isEmpty()) return Result.Err("行情暂不可达：这批票源一条都没回")
         // **零请求估值合并**（2026-12-09，T-010）：竞速里输掉的那条 HTTP 腿往往已经把 PE/PB/市值
         // 带回来了（写在 [valuationStash]），而这里的 `rows` 是赢家那条腿的整行 —— 以前从不读 stash，
@@ -1734,8 +1748,8 @@ class HybridRepository(
             (r as? Result.Ok)?.value?.let { observeQuotesSignal(it) }
             return r
         }
-
-        skeletonTry(secids)?.let { return it }
+        // 休市轮询可能只发一次，不把唯一一次机会交给骨架。
+        if (preferQuoteSkeleton()) skeletonTry(secids)?.let { return it }
         fullCalls.incrementAndGet()
         // 闸门：**先验证再认赢**。三条硬规则，任何一条不过这条腿就作废、
         // 让另一条腿去赢（而不是"返回部分结果"——部分结果会让界面把旧行当成新行）。
@@ -1969,7 +1983,7 @@ class HybridRepository(
         // ③b 跨交易日：cursor 是服务端全局版本号，跨日会跳（见 `deltaDay` 注释）。
         // 每轮只读一次交易日；不变时是个 volatile 读，代价可忽略。归零后本轮的 cursor 全是 0，
         // 服务端按"全量快照"语义回，`deltaChanged` 也就不会被"伪变化"污染。
-        val day = runCatching { clockProvider().let { com.ceres.data.clock.MarketClock.sessionTradingDate() } }
+        val day = runCatching { clockProvider().let { com.ceres.data.clock.MarketClock.dataSourceDay() } }
             .getOrDefault("")
         if (day.isNotEmpty() && day != deltaDay) {
             deltaDay = day
@@ -2073,12 +2087,10 @@ class HybridRepository(
      */
     override suspend fun trendsLive(secid: String, days: Int): Result<List<TrendPoint>> {
         if (!isCnLeg(secid)) return Result.Err(foreignSecid(secid))
-        val session = runCatching {
-            com.ceres.data.clock.MarketClock.sessionState().session
-        }.getOrNull()
-        val live = session == com.ceres.data.clock.MarketClock.Session.TRADING ||
-            session == com.ceres.data.clock.MarketClock.Session.CALL_AUCTION ||
-            session == com.ceres.data.clock.MarketClock.Session.AUCTION_GAP
+        val live = runCatching {
+            val c = com.ceres.data.clock.MarketClock.now()
+            com.ceres.data.clock.MarketClock.isLiveQuote(com.ceres.data.clock.MarketClock.phase(c))
+        }.getOrDefault(false)
         if (!live) return trends(secid, days)
         val r = run(
             SourceMatrix.Api.TRENDS,
@@ -2718,7 +2730,8 @@ class HybridRepository(
 
     override suspend fun rank(kind: RankKind, limit: Int): Result<List<Quote>> {
         val sk = skRank(kind)
-        if (skeletonGate(sk)) {
+        suspend fun cachedRank(): Result<List<Quote>>? {
+            if (!skeletonGate(sk)) return null
             val snap = skelRead(sk, com.ceres.data.local.Skeletons.quotes)
             // 骨架只能"凑够这次请求"才算数：旧骨架可能只有 5 条（早先 TDX 对成交额榜只回 5 条，
             // 那份残缺结果被落盘了）。拿 5 条当"成交额榜前 10"就是在缩小世界，所以条数不够就走网络。
@@ -2729,7 +2742,10 @@ class HybridRepository(
                 )
                 return Result.Ok(snap.value.take(limit))
             }
+            return null
         }
+        val skeletonFirst = preferQuoteSkeleton()
+        if (skeletonFirst) cachedRank()?.let { return it }
         // 通达信 `0x054B` 是服务端排序榜（单页 80 只、热 204ms），实测涨幅榜前 10 与 HTTP 榜
         // 10/10 一致 → 让它当首腿；资金榜它没有排序键（返回 Err），那种情况干脆不发这条腿，
         // 免得白烧一次连接又让竞速闸门多一次"脏数据"。
@@ -2738,6 +2754,7 @@ class HybridRepository(
             add(httpLeg { http.rank(kind, limit) })
         }
         val r = run(SourceMatrix.Api.RANK, legs)
+        if (!skeletonFirst && (r as? Result.Ok)?.value.isNullOrEmpty()) cachedRank()?.let { return it }
         // 竞速只看"谁先回、数据干净"，不看"回了几条"。实测 TDX 对 `SORT_AMOUNT` 只回 5 条
 
         // 补一手：赢家的条数不到请求数一半时，再问一次别的腿，取更长的那个（同样保留赢家优先）。
@@ -3045,7 +3062,11 @@ class HybridRepository(
             // 港美期货由 GlobalRepository 自己实现；这里只兜住 A 股
             return Result.Err(foreignSecid(secid))
         }
-        val today = runCatching { com.ceres.data.clock.MarketClock.sessionTradingDate() }.getOrDefault("")
+        // 迷你走势的 `at` 是「这份数据属于哪个场次日」：盘中前（<09:30）是上一交易日，
+        // 不能拿 dataSourceDay（09:00 换日）——那会让盘前 09:20 把昨日的线标成今天。
+        val today = runCatching {
+            com.ceres.data.clock.MarketClock.sessionTradingDay(com.ceres.data.clock.MarketClock.ClockMarket.CN)
+        }.getOrDefault("").replace("-", "")
         // ① 分时（今天的曲线，最新鲜）
         (trends(secid, 1) as? Result.Ok)?.value?.takeIf { it.isNotEmpty() }?.let {
             return Result.Ok(MiniSeries(it, stale = false, at = today, source = "trends"))
@@ -3129,10 +3150,9 @@ class HybridRepository(
     }
 
     private fun screenMemoTtl(): Long {
-        val s = runCatching { com.ceres.data.clock.MarketClock.now() }.getOrNull()
-        val trading = s?.let {
-            it.isTradeDay && it.minutes in 9 * 60 + 15..15 * 60 + 5
-        } ?: true
+        val trading = runCatching {
+            com.ceres.data.clock.MarketClock.isTradingWindow(com.ceres.data.clock.MarketClock.now())
+        }.getOrDefault(true)
         return if (trading) 60_000L else 600_000L
     }
 
@@ -3906,7 +3926,7 @@ class HybridRepository(
         BundlePart.TRENDS -> {
             val points: List<TrendPoint> = (v as? List<*>)?.mapNotNull { it as? TrendPoint } ?: emptyList()
             val last: TrendPoint = points.lastOrNull() ?: return 0L
-            trendEpoch(last.time)
+            trendEpoch(last.time, market)
         }
         else -> 0L
     }
@@ -3918,20 +3938,25 @@ class HybridRepository(
             MarketMode.HK, MarketMode.US -> 16 * 60
             else -> 15 * 60
         }
-        val t = MarketClock.at(date, minutes).epochMillis
+        // 按**该市场的时区**算收盘时刻（旧写法钉死上海时区：港美收盘被算晚 8 小时）。
+        val t = MarketClock.at(date, minutes, 0, market.toClockMarket()).epochMillis
         return if (t > System.currentTimeMillis()) 0L else t
     }
 
-    /** 分时末点 → 数据时刻：末点 HH:mm 挂在**当前交易日**上；换不出来就是 0。 */
-    private fun trendEpoch(hhmm: String): Long {
+    /**
+     * 分时末点 → 数据时刻：末点 HH:mm 挂在该市场**当前场次日**（`sessionTradingDay`，按市场时区、
+     * 首段开盘换日）上，按该市场时区换算；换不出来、或算出在未来，一律 0。
+     * 旧实现用 `dataSourceDay()`（写死上海、09:00 换日）——港美分时时刻会错 8 小时/错一天。
+     */
+    private fun trendEpoch(hhmm: String, market: MarketMode): Long {
         if (hhmm.length != 5 || hhmm[2] != ':') return 0L
-        val day = MarketClock.sessionTradingDate()          // yyyyMMdd
-        if (day.length != 8) return 0L
-        val date = day.substring(0, 4) + "-" + day.substring(4, 6) + "-" + day.substring(6, 8)
+        val clockMarket = market.toClockMarket()
+        val date = runCatching { MarketClock.sessionTradingDay(clockMarket) }.getOrNull() ?: return 0L
+        if (date.length != 10) return 0L
         val h = hhmm.substring(0, 2).toIntOrNull() ?: return 0L
         val m = hhmm.substring(3, 5).toIntOrNull() ?: return 0L
         if (h > 23 || m > 59) return 0L
-        val t = MarketClock.at(date, h * 60 + m).epochMillis
+        val t = MarketClock.at(date, h * 60 + m, 0, clockMarket).epochMillis
         // 末点比"现在"还晚 = 拿的是昨天的末点被挂到了今天（盘前），写 0。
         return if (t > System.currentTimeMillis()) 0L else t
     }
@@ -4298,6 +4323,9 @@ class HybridRepository(
     fun rejections(): Long = rejections.get()
 
     companion object {
+        internal fun preferQuoteSkeleton(now: Long = System.currentTimeMillis()): Boolean =
+            MarketClock.isOpen(MarketClock.phase(MarketClock.at(now)))
+
 
         private const val QUOTES_DEADLINE_MS = 1_500L
 
@@ -4479,4 +4507,14 @@ internal fun cleanQuoteIdentities(
 suspend fun forceDetailRefresh(repo: MarketRepository, secid: String): Result<StockDetail> {
     val target = if (repo is SwitchableRepository) repo.repoForSecid(secid) else repo
     return if (target is HybridRepository) target.refreshDetail(secid) else target.detail(secid)
+}
+
+/**
+ * 同业比较的「所属行业板块」反查入口（UI 用；放 data 层避免页面直接调 boardsOf() 扩大
+ * PagePlan 绕过计数——页面级 PagePlan 没有「按股票反查板块」这个数据集）。
+ * 外壳仓库先拆到该标的实际腿再查。
+ */
+suspend fun boardsOfForUi(repo: MarketRepository, secid: String): Result<List<Board>> {
+    val target = if (repo is SwitchableRepository) repo.repoForSecid(secid) ?: repo else repo
+    return target.boardsOf(secid)
 }

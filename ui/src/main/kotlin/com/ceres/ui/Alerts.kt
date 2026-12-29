@@ -1,6 +1,7 @@
 package com.ceres.ui
 
 import com.ceres.data.Quote
+import com.ceres.data.MarketMode
 import com.ceres.data.clock.MarketClock
 import com.ceres.data.status.SecurityKind
 import com.ceres.data.status.SecurityStatus
@@ -84,12 +85,20 @@ data class PriceAlert(
         fun newId(secid: String, kind: AlertKind, threshold: Double, nowMs: Long): String =
             "${secid}_${kind.name}_${fmt2(threshold).replace('.', 'x')}_$nowMs"
 
-        /** 今日收盘（15:00）对应的时间戳，给"只今天有效"的预警当默认期限。 */
-        fun endOfTradingDay(nowMs: Long): Long {
-            val dayMs = 24L * 60 * 60 * 1000
-            val startOfDay = nowMs - (nowMs % dayMs)
-            // 简化：按 UTC 日界 + 15:00 偏移。手机端时区由上层决定，这里只保证"当天晚些时候过期"。
-            return startOfDay + 15L * 60 * 60 * 1000
+        /**
+         * 「只今天有效」的到期点：按 [secid] 推出所属市场，交给 [MarketClock.nextCloseAt]。
+         *
+         * 旧写法是「UTC 日界 + 15 小时」（北京时区下是 23:00 而不是 15:00，且港美/期货全错）；
+         * 现在：CN 15:00、HK/US 各自时区 16:00、FUT 含夜盘 02:30；已收盘或非交易日建 → 下一交易日收盘。
+         */
+        fun endOfTradingDay(secid: String, nowMs: Long): Long {
+            val market = when (MarketMode.of(secid)) {
+                MarketMode.HK -> MarketClock.ClockMarket.HK
+                MarketMode.US -> MarketClock.ClockMarket.US
+                MarketMode.FUT -> MarketClock.ClockMarket.FUT
+                MarketMode.CN -> MarketClock.ClockMarket.CN
+            }
+            return MarketClock.nextCloseAt(market, nowMs)
         }
 
 
@@ -146,23 +155,10 @@ object AlertEngine {
     fun isTradingSession(
         clock: MarketClock.ClockNow = MarketClock.now(),
         market: MarketClock.ClockMarket = MarketClock.ClockMarket.CN,
-    ): Boolean {
-        val session = MarketClock.sessionState(clock, market).session
-        val closeMin = MarketClock.profile(market).sessions.last().last
-        return when (session) {
-            MarketClock.Session.TRADING,
-            MarketClock.Session.CALL_AUCTION,
-            MarketClock.Session.AUCTION_GAP,
-            -> true
-
-            MarketClock.Session.CLOSED -> clock.minutes <= closeMin + POST_CLOSE_GRACE_MIN
-
-            MarketClock.Session.PRE_OPEN,
-            MarketClock.Session.LUNCH_BREAK,
-            MarketClock.Session.NON_TRADE_DAY,
-            -> false
-        }
-    }
+    ): Boolean =
+        // 口径统一到 MarketClock.canAlert（isLiveQuote + 秒级收盘缓冲 [收盘, 收盘+settleMinutes)）。
+        // POST_CLOSE_GRACE_MIN 与 MarketProfile.settleMinutes 默认值同为 5，不要只改一边。
+        MarketClock.canAlert(clock, market)
 
     /**
      * 提示条的**次行**：解释"为什么现在不判定、什么时候恢复"。
@@ -377,6 +373,71 @@ object AlertEngine {
         )
     }
 
+    /**
+     * 按**每条预警自己所属市场**的时段闸门跑一轮前台判定（1-6，2026-12-28）。
+     *
+     * 为什么不能统一按 A 股：美股盘中（北京 21:30–04:00）按 A 股口径是「已收盘」→ 页面
+     * 不判定、轮询也停 ⇒ 美股预警在前台永远不响。分组口径与后台
+     * `AlertCheck.runOnceByMarket` 一致（各组用本市场时钟 + 本市场 sessionOpen 调 [evaluateEx]）。
+     * 单市场时直接返回那一组的结果，与旧行为逐字段相同。
+     */
+    fun evaluateExByMarket(
+        alerts: List<PriceAlert>,
+        quotes: List<Quote>,
+        nowMs: Long = System.currentTimeMillis(),
+        marketOf: (String) -> MarketClock.ClockMarket = { MarketClock.ClockMarket.CN },
+    ): EvalOutcome {
+        if (alerts.isEmpty() || quotes.isEmpty()) {
+            lastEvalNote = null
+            return EvalOutcome(judgedAtMs = nowMs)
+        }
+        val byMarket = LinkedHashMap<MarketClock.ClockMarket, MutableList<PriceAlert>>()
+        alerts.forEach { a -> byMarket.getOrPut(marketOf(a.secid)) { mutableListOf() } += a }
+        val parts = byMarket.map { (market, group) ->
+            val clock = MarketClock.at(nowMs, market)
+            val ids = group.mapTo(HashSet()) { it.secid }
+            market to evaluateEx(group, quotes.filter { it.secid in ids }, clock, isTradingSession(clock, market))
+        }
+        if (parts.size == 1) return parts[0].second
+        val outcomes = parts.map { it.second }
+        val firings = outcomes.flatMap { it.firings }
+        val judgedAny = outcomes.any { it.judgedQuotes > 0 }
+        val allSessionBlocked = outcomes.all { it.noteKind == EvalOutcome.NoteKind.SESSION }
+        val stale = outcomes.filter { it.noteKind == EvalOutcome.NoteKind.STALE }
+        val note: String?
+        val noteKind: EvalOutcome.NoteKind
+        when {
+            allSessionBlocked -> {
+                note = outcomes.mapNotNull { it.note }.distinct().joinToString("；").ifEmpty { null }
+                noteKind = EvalOutcome.NoteKind.SESSION
+            }
+            !judgedAny -> {
+                note = outcomes.mapNotNull { it.note }.distinct().joinToString("；").ifEmpty { null }
+                noteKind = if (stale.isNotEmpty()) EvalOutcome.NoteKind.STALE else EvalOutcome.NoteKind.NONE
+            }
+            stale.isNotEmpty() -> {
+                note = stale.mapNotNull { it.note }.distinct().joinToString("；").ifEmpty { null }
+                noteKind = if (note != null) EvalOutcome.NoteKind.STALE else EvalOutcome.NoteKind.NONE
+            }
+            else -> { note = null; noteKind = EvalOutcome.NoteKind.NONE }
+        }
+        lastEvalNote = note
+        val labelParts = outcomes.filter { it.judgedQuotes > 0 }.ifEmpty { outcomes }
+        return EvalOutcome(
+            firings = firings,
+            judgedAtMs = nowMs,
+            judgedQuotes = outcomes.sumOf { it.judgedQuotes },
+            skippedQuotes = outcomes.sumOf { it.skippedQuotes },
+            skippedTradeless = outcomes.sumOf { it.skippedTradeless },
+            skippedNoBase = outcomes.sumOf { it.skippedNoBase },
+            note = note,
+            noteKind = noteKind,
+            noteTitle = if (allSessionBlocked) outcomes.mapNotNull { it.noteTitle }.distinct().joinToString(" / ").ifEmpty { null } else null,
+            sessionLabel = labelParts.map { it.sessionLabel }.filter { it.isNotEmpty() }.distinct().joinToString(" / "),
+            sessionNote = (labelParts + outcomes).mapNotNull { it.sessionNote }.distinct().joinToString("；").ifEmpty { null },
+        )
+    }
+
     private class Hit(val observed: Double, val reason: String)
 
     /**
@@ -444,7 +505,7 @@ object AlertEngine {
         enabled = true,
         firedAtMs = null,
         firedPrice = null,
-        expiresAtMs = alert.expiresAtMs?.let { if (it <= nowMs) PriceAlert.endOfTradingDay(nowMs) else it },
+        expiresAtMs = alert.expiresAtMs?.let { if (it <= nowMs) PriceAlert.endOfTradingDay(alert.secid, nowMs) else it },
     )
 }
 

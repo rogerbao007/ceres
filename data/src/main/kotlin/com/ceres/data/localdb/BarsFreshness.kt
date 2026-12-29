@@ -5,8 +5,11 @@ import com.ceres.data.clock.MarketClock
 
 object BarsFreshness {
 
-    /** 当日 K 线在收盘后多久才算"定稿"。15:05 是留给收盘竞价撮合与交易所推送延迟的余量。 */
-    const val SETTLE_MINUTES = 15 * 60 + 5
+    /**
+     * 当日 K 线在收盘后多久才算"定稿"：A 股收盘分钟 + `settleMinutes`（5，留给收盘竞价撮合与
+     * 交易所推送延迟）。从 `MarketProfile` 派生，不再写死 15:05（2026-12-28 1-7）。
+     */
+    val SETTLE_MINUTES: Int = MarketClock.profile(MarketClock.ClockMarket.CN).let { it.lastCloseMinute + it.settleMinutes }
 
     /**
      * 重叠区间比价容差：同一天的收盘价，本地与服务器差超过这个比例，就认为**不是同一套复权口径**

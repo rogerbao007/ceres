@@ -1,6 +1,8 @@
 package com.ceres.data.units
 
 import com.ceres.data.MarketMode
+import com.ceres.data.clock.MarketClock
+import com.ceres.data.clock.MarketClock.ClockMarket
 
 
 
@@ -349,7 +351,18 @@ object Units {
      * （茅台 28.83 vs 腾讯 22.61，差 21.6%），两个口径混在一张表里会让"估值排序"整体错位，
      * 所以 tdx 的 pe 一律置 0（表示"该源不提供 TTM"），由 http 腿补齐；UI 显示 0 时走"—"。
      */
-    fun normalizeQuote(q: com.ceres.data.Quote, source: String): com.ceres.data.Quote {
+    fun normalizeQuote(q: com.ceres.data.Quote, source: String): com.ceres.data.Quote =
+        normalizeQuote(q, source, System.currentTimeMillis())
+
+    fun normalizeQuote(
+        q: com.ceres.data.Quote, source: String, nowMs: Long,
+        market: ClockMarket = when (MarketMode.of(q.secid)) {
+            MarketMode.HK -> ClockMarket.HK
+            MarketMode.US -> ClockMarket.US
+            MarketMode.FUT -> ClockMarket.FUT
+            else -> ClockMarket.CN
+        },
+    ): com.ceres.data.Quote {
         var out = q
         if (isConvertibleBond(q.secid)) {
             val lots = bondLotsFromAmount(q.amount, q.price)
@@ -372,38 +385,25 @@ object Units {
             // 静态 PE 不能冒充 TTM：置 0，让上层用 http 腿补，而不是让两个口径混排
             out = out.copy(pe = 0.0)
         }
-
-        //
-        // `stale` 原来只在**落盘/骨架**路径置位（`CacheCodecs.quotes.stampAged` 用落盘时刻），
-        // 从没比过**源给的行情时间**。实测（15:26 收盘后）南银转债 `quoteAt=09:00:00`（距今 6 小时，
-        // 停牌前最后成交）却 `stale=false` —— 界面把它当今天的现价。
-        //
-        // 判据刻意宽松：只在**非连续竞价时段**判，且阈值给 30 分钟。
-        // 因为盘中腾讯的 `f[30]` 只到分钟、`quoteAt` 天生就有几十秒延迟，
-        // 拿盘中比会每天刷假红；而收盘后"距今半小时以上"就已经不可能是当天的实时价了。
-        if (!out.stale && out.quoteAt > 0 && source != "tdx") {
-            val open = com.ceres.data.clock.MarketClock.sessionState().isOpen
-            if (!open) {
-                val ageMs = System.currentTimeMillis() - out.quoteAt
-                if (ageMs > STALE_AFTER_SESSION_MS) {
-                    out = out.copy(stale = true)
-                }
-            }
+        // 休市时间不消耗行情寿命。骨架/失败回退自带的 stale 不可抹掉；无时间戳也不编造日期。
+        if (!out.stale && out.quoteAt > 0 && !isCurrentQuote(out.quoteAt, market, nowMs)) {
+            out = out.copy(stale = true)
         }
         return out
     }
 
+    /** A 股按集合竞价开始 09:15 换场（见 `MarketClock.quoteSessionDate`）；港美按当地开市时间和假日表。期货比较夜盘归属日而非自然日。 */
+    fun isCurrentQuote(quoteAt: Long, market: ClockMarket, nowMs: Long): Boolean {
+        if (quoteAt <= 0L) return false
+        val now = MarketClock.at(nowMs, market)
+        if (market == ClockMarket.CN) return MarketClock.ymd8Of(quoteAt) == MarketClock.quoteSessionDate(now)
+        val quote = MarketClock.at(quoteAt, market)
+        val day = if (market == ClockMarket.FUT) MarketClock.sessionTradingKey(quote, market) else quote.date
+        return day == MarketClock.sessionTradingKey(now, market)
+    }
+
     // ---------------------------------------------------------------- 格式化
 
-
-    /**
-     * 非盘中时段"源时间戳超过这个年龄就算旧价"。
-     *
-     * 30 分钟的依据：收盘后距 15:00 已过半小时的报价，不可能是"当前这一场"的成交价
-     * （A 股 15:00 收盘、港股 16:00、美股 16:00 ET），而盘中不判（见 [normalizeQuote]）。
-     * 这个值不参与任何取数决策，只影响 `Quote.stale` 这个**显示语义**，所以宽松优先。
-     */
-    private const val STALE_AFTER_SESSION_MS = 30 * 60 * 1000L
 
     const val DASH = "—"
 

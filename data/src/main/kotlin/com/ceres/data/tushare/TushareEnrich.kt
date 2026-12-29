@@ -187,7 +187,7 @@ object TushareEnrich {
         if (!isAShare(secid)) return Result.Err("tushare daily 只覆盖 A 股")
         val tsCode = TushareClient.tsCodeOf(secid) ?: return Result.Err("无法把 $secid 映射成 ts_code")
         val n = limit.coerceIn(1, 500)
-        val end = MarketClock.sessionTradingDate()
+        val end = MarketClock.dataSourceDay()
         val start = shiftDays(end, -(n * 2 + 40))
         val bars = when (val r = TushareClient.daily(t, tsCode, start, end)) {
             is Result.Ok -> r.value
@@ -233,7 +233,7 @@ object TushareEnrich {
         val mkt = secid.substringBefore('.')
         val tsCode = TushareClient.tsCodeOf(secid) ?: return Result.Err("无法把 $secid 映射成 ts_code")
         val n = limit.coerceIn(1, 500)
-        val end = MarketClock.sessionTradingDate()
+        val end = MarketClock.dataSourceDay()
         val start = shiftDays(end, -(n * 2 + 40))
         val r = when (mkt) {
             "116" -> TushareClient.hkDaily(t, tsCode, start, end)

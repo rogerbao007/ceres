@@ -2,6 +2,7 @@ package com.ceres.data.local
 
 import com.ceres.data.Bar
 import com.ceres.data.TrendPoint
+import com.ceres.data.clock.MarketClock
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -227,7 +228,9 @@ class MinuteVault(
     /** 最近 [days] 天的分时拼起来（冷启动首屏用：默认 2 天）。 */
     fun recent(secid: String, days: Int = RECENT_DAYS): List<TrendPoint> {
         val out = ArrayList<TrendPoint>()
-        var d = LocalDate.now()
+        // 日期按**上海时区**（MarketClock.todayKey），不能用设备时区的 LocalDate.now()：
+        // 设备时区不是上海时，北京 00:00–08:00 会算成前一天，读不到刚写进去的当日分时。
+        var d = todayLocalDate()
         var i = 0
         while (i < days) {
             val date = d.toString()
@@ -237,8 +240,8 @@ class MinuteVault(
                 i++
             }
             d = d.minusDays(1)
-            if (out.isEmpty() && i == 0 && d.isBefore(LocalDate.now().minusDays(10))) break
-            if (d.isBefore(LocalDate.now().minusDays(30))) break
+            if (out.isEmpty() && i == 0 && d.isBefore(todayLocalDate().minusDays(10))) break
+            if (d.isBefore(todayLocalDate().minusDays(30))) break
         }
         return out
     }
@@ -254,7 +257,7 @@ class MinuteVault(
      *
      * @return 搬走的日柱条数
      */
-    fun archiveMonths(keepDays: Int = 250, today: LocalDate = LocalDate.now()): Int {
+    fun archiveMonths(keepDays: Int = 250, today: LocalDate = todayLocalDate()): Int {
         val dayRoot = dayRoot() ?: return 0
         val cutoff = today.minusDays(keepDays.toLong()).toString()
         var moved = 0
@@ -373,7 +376,7 @@ class MinuteVault(
         var freed = 0L
         val root = minuteRoot()
         if (root != null) {
-            val cutoff = LocalDate.now().minusDays(KEEP_MINUTE_DAYS.toLong())
+            val cutoff = todayLocalDate().minusDays(KEEP_MINUTE_DAYS.toLong())
             for (d in root.listFiles().orEmpty()) {
                 val date = runCatching { LocalDate.parse(d.name) }.getOrNull() ?: continue
                 if (date.isBefore(cutoff)) {
@@ -607,7 +610,10 @@ class MinuteVault(
     private fun minuteLabel(minute: Int): String =
         String.format(java.util.Locale.US, "%02d:%02d", minute / 60, minute % 60)
 
-    private fun today(): String = LocalDate.now().toString()
+    /** 上海时区的今天（`yyyy-MM-dd`）；设备时区不参与，见 [MarketClock.todayKey]。 */
+    private fun today(): String = MarketClock.todayKey()
+
+    private fun todayLocalDate(): LocalDate = LocalDate.parse(MarketClock.todayKey())
 
     private fun countFiles(d: File): Int =
         d.walkTopDown().count { it.isFile && (it.name.endsWith(".bin") || it.name.endsWith(".daily")) }

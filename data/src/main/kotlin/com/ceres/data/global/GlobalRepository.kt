@@ -9,6 +9,7 @@ import com.ceres.data.CacheKind
 import com.ceres.data.Capital
 import com.ceres.data.LatencySample
 import com.ceres.data.MarketMode
+import com.ceres.data.toClockMarket
 import com.ceres.data.MarketRepository
 import com.ceres.data.NewsItem
 import com.ceres.data.OrderBook
@@ -967,8 +968,12 @@ class GlobalRepository(
 
 
     /** 归一化（转债张→手 / 指数量纲 / PE 口径）：海外市场同样适用。 */
-    private fun List<Quote>.norm(): List<Quote> =
-        map { com.ceres.data.units.Units.normalizeQuote(it, "tencent") }
+    private fun List<Quote>.norm(): List<Quote> {
+
+        val now = System.currentTimeMillis()
+        val market = clockMarketOf()
+        return map { com.ceres.data.units.Units.normalizeQuote(it, "tencent", now, market) }
+    }
 
     private fun rebind(hits: List<Quote>, ids: List<String>): List<Quote> {
         val byCode = HashMap<String, String>(ids.size * 2)
@@ -1446,16 +1451,16 @@ class GlobalRepository(
     }
 
     /**
-     * 末根 K 线所属交易日 == [com.ceres.data.clock.MarketClock.sessionTradingDate]（本市场时钟）
+     * 末根 K 线所属交易日 == [com.ceres.data.clock.MarketClock.dataSourceDay]（本市场时钟）
      * 才算"当前这一场"。
      *
      * 为什么要有：`barsToTrends(days<=1)` 只取"最后一天"，但那一天可能是**上一场**——
      * 美股盘前（北京 17:00–22:30）、期货夜盘、A 股 09:30 之前，源里都只有上一场整段。
      * 直接接成"今天的分时"，就会把昨天的走势画到今天的卡上（2026-11-26 lead 定的口径：
-     * 判定只许用 `MarketClock.sessionTradingDate`，**这里不许自己再定一套规则**）。
+     * 判定只许用 `MarketClock.dataSourceDay`，**这里不许自己再定一套规则**）。
      *
      * 盘前的语义：美股只有常规时段数据，美东 04:00–09:30 抓到的整段属于上一场，
-     * `sessionTradingDate` 会给出上一交易日 → 与末根日期不等 → 不合格 → 上层显示「暂无分时」。
+     * `dataSourceDay` 会给出上一交易日 → 与末根日期不等 → 不合格 → 上层显示「暂无分时」。
      */
 
     private fun clockMarketOf(): com.ceres.data.clock.MarketClock.ClockMarket = when (mode) {
@@ -1469,7 +1474,7 @@ class GlobalRepository(
         val d = lastDate?.take(10) ?: return false
         if (d.length < 10) return false
         val cm = clockMarketOf()
-        // 2026-12-04 P0：这里曾经用 `sessionTradingDate()`——它写死 `Asia/Shanghai` 且"09:00 前退一天"
+        // 2026-12-04 P0：这里曾经用 `dataSourceDay()`——它写死 `Asia/Shanghai` 且"09:00 前退一天"
         // 是 A 股规矩。北京时间 09:07（纽约周四 20:07 收盘后）拿它比美股 K 线日期**永远不等**，
 
         // 修法：改用 `sessionTradingDay(market)`——同一张规则表，但"今天"按**市场时区**算。
@@ -2379,7 +2384,10 @@ class GlobalRepository(
         val id = secid.trim()
         if (id.isEmpty()) return Result.Err("miniSeries(): empty secid")
         if (!owns(id)) return foreignErr(id)
-        val today = runCatching { com.ceres.data.clock.MarketClock.sessionTradingDate() }.getOrDefault("")
+        // 场次日按该 secid 自己的市场算（旧写法用 A 股 dataSourceDay：港美迷你走势的 at 会标错日）。
+        val today = runCatching {
+            com.ceres.data.clock.MarketClock.sessionTradingDay(MarketMode.of(id).toClockMarket())
+        }.getOrDefault("").replace("-", "")
         // ① 当日分时（最新鲜；港美港股有真分时、美股新浪分钟、期货新浪 1 分钟）
         (trends(id, 1) as? Result.Ok)?.value?.takeIf { it.isNotEmpty() }?.let {
             return Result.Ok(com.ceres.data.MiniSeries(it, stale = false, at = today, source = "trends"))

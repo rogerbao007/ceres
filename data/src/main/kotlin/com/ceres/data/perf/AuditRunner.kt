@@ -39,7 +39,7 @@ object AuditRunner {
     /** 首屏/轮询调用它：只排队，不同步做任何事。 */
     fun onQuotes(quotes: List<Quote>, localBars: (String) -> List<Bar>, scope: CoroutineScope) {
         if (quotes.isEmpty()) return
-        val day = runCatching { MarketClock.sessionTradingDate() }.getOrDefault("")
+        val day = runCatching { MarketClock.dataSourceDay() }.getOrDefault("")
         val todo = quotes.filter { q -> q.secid.isNotEmpty() && done["${q.secid}@$day"] == null }
             .take(8) // 一次最多排 8 只，避免轮询高峰期堆任务
         if (todo.isEmpty()) {

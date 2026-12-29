@@ -101,7 +101,10 @@ android {
         debug {
             // **不加 `.debug` 后缀**：debug 与 release 共用同一个 applicationId
             // （`com.ceres.android`），装哪个都是同一个应用，数据也同一份。
-            // 两边都用仓库里的 `tools/debug.keystore` 签名，所以能互相覆盖安装。
+
+            // 否则 AGP 默认 `$HOME/.android/debug.keystore`；`tools/build.sh` 的重签按同一顺序挑钥匙，
+            // 所以"assembleDebug 产物"与"build.sh 产物"签名一致，可互相覆盖安装。
+            // 这一行是 `buildTypes.debug.signingConfig`（合法标准写法），不是给 debug 自己赋值。
             signingConfig = signingConfigs.getByName("debug")
         }
     }

@@ -82,6 +82,7 @@ import com.ceres.ui.activeAlertCount
 import com.ceres.ui.AppState
 import com.ceres.ui.PriceAlert
 import com.ceres.ui.component.NumText
+import com.ceres.ui.component.NoticeBand
 import com.ceres.ui.component.OsButton
 import com.ceres.ui.component.OsButtonStyle
 import com.ceres.ui.component.OsCard
@@ -210,7 +211,9 @@ fun AlertsScreen(
         // 时间一律取市场时钟（Asia/Shanghai），不看设备时区：
 
         val now = clock()
-        val result = AlertEngine.evaluateEx(state.alerts.toList(), quotes, now)
+        // 按每条预警自己所属市场的时段闸门判（1-6）：美股盘中按 A 股口径是已收盘，
+        // 统一用 A 股时钟会让美股预警在前台永远不判定。
+        val result = AlertEngine.evaluateExByMarket(state.alerts.toList(), quotes, now.epochMillis, ::alertMarketOf)
         outcome = result
         if (result.judgedQuotes > 0) lastJudgedAt = result.judgedAtMs
         lastFired = state.applyAlertFirings(result.firings)
@@ -568,8 +571,20 @@ private fun rememberAlertQuotes(state: AppState, secids: List<String>, tick: Int
         val checkStatus = secids.any { MarketMode.of(it) == MarketMode.CN }
         var nextCheck = 0L
         while (true) {
-            val st = com.ceres.data.clock.MarketClock.sessionState()
-            val eff = com.ceres.ui.component.PollPolicy.effectivePeriod(period, st, com.ceres.data.perf.DayPolicy.Dataset.QUOTES)
+            // 1-6：时段闸门按列表里每条 secid 自己的市场算——任一市场可判定就轮询；
+            // 旧写法统一按 A 股时钟，美股盘中（北京 21:30–04:00）会直接不轮询。
+            val nowMs = System.currentTimeMillis()
+            val secidMarkets = secids.map { alertMarketOf(it) }.distinct()
+            val liveMarket = secidMarkets.firstOrNull { m ->
+                com.ceres.data.clock.MarketClock.canAlert(com.ceres.data.clock.MarketClock.at(nowMs, m), m)
+            }
+            val gateMarket = liveMarket ?: secidMarkets.firstOrNull() ?: com.ceres.data.clock.MarketClock.ClockMarket.CN
+            val st = com.ceres.data.clock.MarketClock.sessionState(
+                com.ceres.data.clock.MarketClock.at(nowMs, gateMarket), gateMarket,
+            )
+            val eff = com.ceres.ui.component.PollPolicy.effectivePeriod(
+                period, st, com.ceres.data.perf.DayPolicy.Dataset.QUOTES, gateMarket,
+            )
             if (!first && eff <= 0) {
                 delay(com.ceres.ui.component.PollPolicy.waitMs(eff, st))
                 continue
@@ -600,6 +615,17 @@ private fun rememberAlertQuotes(state: AppState, secids: List<String>, tick: Int
 }
 
 // ─────────────────────────────────────────────────────────── 行 / 空态
+
+/** secid → 时钟市场（预警的时段闸门要按每条预警自己的市场算，1-6）。 */
+private fun alertMarketOf(secid: String): com.ceres.data.clock.MarketClock.ClockMarket =
+    com.ceres.data.MarketMode.of(secid).let { m ->
+        when (m) {
+            com.ceres.data.MarketMode.HK -> com.ceres.data.clock.MarketClock.ClockMarket.HK
+            com.ceres.data.MarketMode.US -> com.ceres.data.clock.MarketClock.ClockMarket.US
+            com.ceres.data.MarketMode.FUT -> com.ceres.data.clock.MarketClock.ClockMarket.FUT
+            com.ceres.data.MarketMode.CN -> com.ceres.data.clock.MarketClock.ClockMarket.CN
+        }
+    }
 
 @Composable
 private fun AlertRow(
@@ -920,12 +946,7 @@ internal fun AlertEditor(
                     val incomingName = targetLabel(pending)
                     val currentName = resolved?.let { (id, name) -> name.ifBlank { id.substringAfter('.') } }
                         ?: "当前标的"
-                    Column(
-                        Modifier.fillMaxWidth()
-                            .clip(OsShapes.thumb)
-                            .background(MaterialTheme.colorScheme.error.copy(alpha = 0.10f))
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                    ) {
+                    NoticeBand(Modifier.fillMaxWidth()) {
                         Text(
                             "编辑中收到新标的：$incomingName（${pending.secid.substringAfter('.')}）",
                             style = MaterialTheme.typography.labelMedium,
@@ -1142,7 +1163,7 @@ internal fun AlertEditor(
                             createdAtMs = nowMs,
                             // 「长期」也有兜底：60 天（以前是 null，永不清理，见 Alerts.kt 的
                             // PriceAlert.longTermExpiry 注释）。
-                            expiresAtMs = if (todayOnly) PriceAlert.endOfTradingDay(nowMs) else PriceAlert.longTermExpiry(nowMs),
+                            expiresAtMs = if (todayOnly) PriceAlert.endOfTradingDay(secid, nowMs) else PriceAlert.longTermExpiry(nowMs),
                         ),
                     )
                 },

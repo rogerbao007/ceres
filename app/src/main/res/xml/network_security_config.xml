@@ -8,23 +8,23 @@
     </base-config>
 
     <domain-config cleartextTrafficPermitted="true">
-
+        
         <domain includeSubdomains="true">qt.gtimg.cn</domain>
         <domain includeSubdomains="true">smartbox.gtimg.cn</domain>
         <domain includeSubdomains="true">ifzq.gtimg.cn</domain>
         <domain includeSubdomains="true">proxy.finance.qq.com</domain>
         <domain includeSubdomains="true">web.ifzq.gtimg.cn</domain>
-
+        
         <domain includeSubdomains="true">hq.sinajs.cn</domain>
         <domain includeSubdomains="true">money.finance.sina.com.cn</domain>
-
+        
         <domain includeSubdomains="true">push2.eastmoney.com</domain>
         <domain includeSubdomains="true">push2his.eastmoney.com</domain>
         <domain includeSubdomains="true">newsapi.eastmoney.com</domain>
         <domain includeSubdomains="true">searchapi.eastmoney.com</domain>
-
+        
         <domain includeSubdomains="true">d.10jqka.com.cn</domain>
-
+        
         <domain includeSubdomains="true">eastmoney.com</domain>
         <domain includeSubdomains="true">sina.com.cn</domain>
         <domain includeSubdomains="true">sina.cn</domain>

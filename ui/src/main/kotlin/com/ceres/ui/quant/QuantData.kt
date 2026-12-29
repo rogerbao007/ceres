@@ -107,6 +107,10 @@ data class ScanSummary(
     private fun scopeSuffix(): String = when {
         // 派生覆盖不足时，"全市场"这四个字是假的（r8p-03）：行情扫了全市场，
         // 但富轴只对覆盖到的那几只判过 —— 两个口径必须分开写，宁可长一点。
+        // 本次又是取样（fullScan=false）时不能写「行情全市场」（QuantFullScanProbe 第 4 条）：
+        // 两个口径并列写，先「取样，非全市场」再写矩阵覆盖。
+        !derivedComplete && !fullScan ->
+            "（取样，非全市场；派生矩阵仅覆盖 $derivedCovered/$derivedNeeded 只，其余按未参与）"
         !derivedComplete -> "（行情全市场，派生矩阵仅覆盖 $derivedCovered/$derivedNeeded 只，其余按未参与）"
         !fullScan -> "（取样，非全市场）"
         scanned >= 5000 -> "（全市场）"
@@ -775,8 +779,9 @@ object QuantMemo {
 
     /** 与数据层 `screenMemoTtl()` 同口径：交易时段 60s，收盘后 600s。 */
     fun ttlMs(): Long {
-        val s = runCatching { com.ceres.data.clock.MarketClock.now() }.getOrNull()
-        val trading = s?.let { it.isTradeDay && it.minutes in 9 * 60 + 15..15 * 60 + 5 } ?: true
+        val trading = runCatching {
+            com.ceres.data.clock.MarketClock.isTradingWindow(com.ceres.data.clock.MarketClock.now())
+        }.getOrDefault(true)
         return if (trading) 60_000L else 600_000L
     }
 

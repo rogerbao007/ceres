@@ -167,3 +167,4 @@ fun rememberScrollFrozen(state: LazyListState): Boolean {
     }
     return frozen
 }
+

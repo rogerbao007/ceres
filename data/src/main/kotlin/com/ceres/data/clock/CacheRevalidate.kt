@@ -8,10 +8,8 @@ import com.ceres.data.clock.MarketClock.Session
 object CacheRevalidate {
 
 
-    fun isMarketLive(now: ClockNow): Boolean = when (MarketClock.sessionState(now, ClockMarket.CN).session) {
-        Session.CALL_AUCTION, Session.TRADING -> true
-        else -> false
-    }
+    fun isMarketLive(now: ClockNow): Boolean =
+        MarketClock.isLiveQuote(MarketClock.phase(now, ClockMarket.CN))
 
     /**
      * 最近一次"已经过去的收盘时刻"（epoch ms，A 股 15:00）。

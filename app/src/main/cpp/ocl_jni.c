@@ -59,7 +59,7 @@ static const char *const DEFAULT_PATHS[] = {
     "libmali.so",                              /* ARM Mali 驱动自带 */
     "/vendor/lib64/libOpenCL.so",              /* 32/64 布局差异的另一条 */
     "/system/vendor/lib/libOpenCL.so",         /* 32 位机型 */
-
+     
     "/system/lib64/egl/libGLES_mali.so",
     "/system/vendor/lib64/egl/libGLES_mali.so",
 };

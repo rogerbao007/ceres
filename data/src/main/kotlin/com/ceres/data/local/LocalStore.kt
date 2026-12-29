@@ -920,9 +920,17 @@ class LocalStore(
             val p = body.removePrefix("bars:").split(':')
             if (p.size >= 3) {
                 val id = p[0] + "|" + p[1]
-                val width = p[2].toIntOrNull() ?: return
+                // 2026-12-29 修（GlobalPrefetchProbe 红：cachedBars=0）：
+                // 港美 K 线键的第三段是**单位版本** `u2s`（`hk:bars:116.00700:101:u2s`，见
+                // GlobalRepository.barsCacheKey），不是宽度。旧写法 `p[2].toIntOrNull() ?: return`
+                // 在登记 symbols 之前就返回 → 港美 bars 从不进索引 → `cachedBars()` 恒空
+                // （预取明明跑成功）。版本段没有宽度含义，按"最宽"（Int.MAX_VALUE）参与 barWide 比较。
+                fun widthOf(seg: String?): Int =
+                    seg?.toIntOrNull() ?: if (seg == BARS_VERSION_SUFFIX) Int.MAX_VALUE else -1
+                val width = widthOf(p[2])
+                if (width < 0) return
                 val cur = barWide[id]
-                val curWidth = cur?.let { bodyOf(it).removePrefix("bars:").split(':').getOrNull(2)?.toIntOrNull() } ?: -1
+                val curWidth = cur?.let { widthOf(bodyOf(it).removePrefix("bars:").split(':').getOrNull(2)) } ?: -1
                 // 更窄的来了：不登记（读路径从最宽那份切片就能拿到它）
                 if (width < curWidth) return
                 barWide[id] = shard
@@ -953,7 +961,8 @@ class LocalStore(
                     shards[shard] = Meta(shard, f, at, size)
                     bytes.addAndGet(size)
                     val syms = symbolsOf(shard)
-                    if (syms != null) for (s in syms) symbols[s] = shard
+                    // 统一走 noteSymbols：它同时维护 barWide（只留最宽那份），直接写 symbols 会漏掉。
+                    if (syms != null) noteSymbols(shard, syms)
                 }
             } catch (t: Throwable) {
             }
@@ -1144,6 +1153,8 @@ class LocalStore(
     companion object {
 
         private val BAR_READ_WIDTHS = intArrayOf(500, 250, 240, 120, 90, 60, 40, 32, 20, 6, 3)
+        /** 港美 bars 缓存键第三段的单位版本标记（不是宽度；见 [noteSymbols] 与 GlobalRepository.barsCacheKey）。 */
+        private const val BARS_VERSION_SUFFIX = "u2s"
         /** `MarketMode.tag` 的市场前缀（`GlobalRepository.k()` 拼出来的），见 [symbolsOf]。 */
         private val MARKET_PREFIXES = listOf("cn:", "hk:", "us:", "fut:")
 

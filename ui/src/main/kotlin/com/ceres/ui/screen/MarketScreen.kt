@@ -1081,7 +1081,7 @@ internal fun <T> rememberDataWithRetry(
         var misses = 0
         while (true) {
             val st = com.ceres.data.clock.MarketClock.sessionState(market)
-            val eff = com.ceres.ui.component.PollPolicy.effectivePeriod(period, st, dataset)
+            val eff = com.ceres.ui.component.PollPolicy.effectivePeriod(period, st, dataset, market)
             if (!first && eff <= 0 && misses !in 1..2) {
                 delay(com.ceres.ui.component.PollPolicy.waitMs(0, st))
                 continue

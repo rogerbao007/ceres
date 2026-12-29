@@ -73,7 +73,7 @@ object NewsBriefMarket {
     fun tradingDate(atMs: Long): String {
 
         // 与 `Bar.date`（`2026-12-21`）直接比较永远不等 → 盘中未完成末根丢不掉（探针第 1 组因此红）。
-        val raw = MarketClock.sessionTradingDate(MarketClock.at(atMs))
+        val raw = MarketClock.dataSourceDay(MarketClock.at(atMs))
         return if (raw.length == 8 && raw.all { it.isDigit() }) {
             raw.substring(0, 4) + "-" + raw.substring(4, 6) + "-" + raw.substring(6)
         } else raw

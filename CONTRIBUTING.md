@@ -19,20 +19,16 @@
 
 ## 2. 构建纪律
 
-- 编译唯一入口是 `./gradlew`（它读 `tools/env.sh` 解析 JDK 17 / Gradle 8.9 / Android SDK）。**不要**在仓库里另起第二套 Gradle 入口，也不要同时开两个构建。
+- 编译唯一入口是 `./gradlew`（它读 `tools/env.sh` 解析 JDK 17 / Gradle 8.9 / Android SDK）。**不要**在仓库里另起第二套 Gradle 入口，也不要同时开两个构建 —— 参考构建机内存只有 16G，两个 Gradle 守护进程就会 OOM。
 - `gradle.properties` 已按小内存机器调好（Gradle 堆 1536m / Kotlin 守护进程 2560m / `workers.max=2` / 空闲 10 分钟自退）。**不要**用 `-Dorg.gradle.jvmargs` 或环境变量再往上调堆；机器紧张时先 `free -g`，`MemAvailable < 4G` 就别开新编译。
 - 一次只跑一个探针（一个探针一个 JVM）。随仓发布只有 8 支 `.kt`（`ProbeUtil`、`LocaleFormatProbe`、`AlertRetargetProbe`、`KeyEncryptionProbe`、`NewsLayoutProbe`、`EdgeFadePaintProbe`、`AnalysisQueueProbe`、`AnalysisFixtures`），其中 `ProbeUtil` 与 `AnalysisFixtures` 是无 `main` 的公共 helper。
 - 首次构建必须联网（AGP / Kotlin / Compose 依赖要下载）；`--offline` 只在依赖已缓存后使用。
-
-## Android 依赖锁
-
-`./gradlew :app:checkLockedGraphs` 严格检查 debug 与 release 的编译、运行依赖。主动升级时执行 `./gradlew :app:checkLockedGraphs --write-locks`，审查 `app/gradle.lockfile` 差异后随依赖声明一起提交。跨平台桌面预览及构建插件不在锁定范围内。
 
 ## 3. 签名与密钥（仓库内零密钥）
 
 - 仓库**不含任何签名文件**：debug 变体用 **AGP 默认的用户调试签名**（`~/.android/debug.keystore`，首次构建由 AGP 在本机自动生成，不属于仓库内容）。
 - 这个签名只够自己装机验证，**不能当作发布版**；发布签名在仓库外准备，任何人不得把 `.jks` / `.keystore` / `keystore.properties` / API Key 提交进仓。
-- 疑似密钥泄露请遵循 [SECURITY.md](SECURITY.md)，切勿在公开讨论中粘贴凭据。
+- 报告"密钥泄露"前先看 [SECURITY.md](SECURITY.md)：本仓不存在内嵌私钥这类问题。
 
 ## 4. 证据格式（PR / 交接 / 报告都按这个写）
 

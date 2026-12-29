@@ -22,9 +22,12 @@ internal data class SecurityDisplay(
     val day: String,
     val status: SecurityStatus?,
     val risk: DelistingRisk?,
+    private val sessionYmd: String,
 ) {
+    // stale 也可能来自骨架：其 quoteAt 是落盘时间，不能用同日洗白。未归一化的旧报价另验场次。
     fun referenceOnly(q: Quote?): Boolean = status?.blocksTrading == true || q == null ||
         !q.hasPrice || !q.price.isFinite() || q.suspended || q.stale ||
+        (q.quoteAt > 0 && MarketClock.ymd8Of(q.quoteAt) != sessionYmd) ||
         (status?.kind == SecurityKind.RESUMED && !isResumedQuote(q, day))
 
     fun summary(q: Quote?): String = listOfNotNull(
@@ -56,9 +59,13 @@ internal data class SecurityDisplay(
     }
 }
 
-internal fun securityDisplay(secid: String, day: String): SecurityDisplay = SecurityDisplay(
+internal fun securityDisplay(secid: String, day: String, sessionYmd: String = day.replace("-", "")): SecurityDisplay = SecurityDisplay(
     day, SecurityStatusStore.lookup(secid, day), SecurityStatusStore.lookupRisk(secid, day),
+    sessionYmd,
 )
+
+internal fun securityAt(secid: String, now: Long): SecurityDisplay =
+    securityDisplay(secid, MarketClock.dashOf(now), MarketClock.quoteSessionDate(MarketClock.at(now)))
 
 /** 只读内存。证据到达、过期、北京时间跨日均重查，不等报价变化，也不在组合中请求网络。 */
 @Composable
@@ -68,16 +75,17 @@ internal fun observeSecurity(secid: String, quote: Quote?): SecurityDisplay? {
     val market = if (secid[0] == '0' && TdxKind.classify(2, code) == TdxKind.STOCK) 2 else secid[0] - '0'
     if (TdxKind.classify(market, code) != TdxKind.STOCK) return null
     val display = key(secid) {
-        val initial = remember { securityDisplay(secid, MarketClock.todayKey()) }
+        val initial = remember { securityAt(secid, System.currentTimeMillis()) }
         produceState(initial) {
             SecurityStatusStore.revision.collectLatest {
                 while (true) {
                     val now = System.currentTimeMillis()
-                    val snapshot = securityDisplay(secid, MarketClock.dashOf(now))
+                    val snapshot = securityAt(secid, now)
                     value = snapshot
                     val midnightIn = 86_400_000L - (now + 8 * 3_600_000L) % 86_400_000L
-                    // Store 在 TTL 到期时也会推进 revision；这里只负责日期变化。
-                    delay(midnightIn)
+                    // 证据按自然日切换，报价按 09:15 集合竞价开始换场。
+                    val rolloverIn = midnightIn - (14 * 3_600_000L + 45 * 60_000L)
+                    delay(if (rolloverIn > 0) rolloverIn else midnightIn)
                 }
             }
         }.value

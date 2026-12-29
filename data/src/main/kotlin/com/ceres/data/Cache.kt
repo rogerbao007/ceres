@@ -4,6 +4,7 @@ import com.ceres.data.clock.CacheRevalidate
 import com.ceres.data.local.LocalStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
@@ -404,7 +405,6 @@ class RepoCache(
      * [tag] 由腿编排在赢家分支回填（见 [CacheTag]）：落库时写进内存条目与磁盘 v2 的 meta 行，
      * 命中时原样带回来。**没传 tag 的调用点 `leg` 就是空串**，那是允许的未知。
      */
-    @Suppress("UNCHECKED_CAST")
     suspend fun <T> getT(
         key: String,
         kind: CacheKind,
@@ -412,6 +412,20 @@ class RepoCache(
         tag: CacheTag = CacheTag.NONE,
         minSize: Int = 0,
         fetch: suspend () -> Result<T>,
+    ): Pair<Result<T>, Hit> = getInternal(key, kind, codec, tag, minSize, false, fetch)
+
+    /** 只有行情、榜单的休市首帧需要等旧盘刷新，其他数据集仍走原始 SWR。 */
+    internal suspend fun quoteRows(
+        key: String, kind: CacheKind, closed: Boolean, fetch: suspend () -> Result<List<Quote>>,
+    ): Result<List<Quote>> {
+        require(kind == CacheKind.QUOTES || kind == CacheKind.RANK)
+        return getInternal(key, kind, CacheCodecs.quotes, CacheTag.NONE, 0, closed, fetch).first
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun <T> getInternal(
+        key: String, kind: CacheKind, codec: CacheCodec<T>?, tag: CacheTag, minSize: Int,
+        awaitAgedQuotes: Boolean, fetch: suspend () -> Result<T>,
     ): Pair<Result<T>, Hit> {
         val now = System.currentTimeMillis()
         // 冷却期内绝不真打网络：有旧值发旧值（陈旧标记由 stampAged 保证），没有就立刻给可读 Err。
@@ -458,7 +472,9 @@ class RepoCache(
         }
         val retryPeers = (kind == CacheKind.BOARDS_OF || key.startsWith("constituentsFull:")) &&
             kotlin.coroutines.coroutineContext[PeerRetry.Key] != null
-        if (!retryPeers && hit != null && sizeOfValue(hit.value) >= minSize) {
+        var refreshAged = awaitAgedQuotes && hit != null && now - hit.at > DISK_STALE_MS &&
+            ((hit.value as? Result.Ok<*>)?.value as? List<*>)?.all { (it as? Quote)?.stale == true } == true
+        if (!retryPeers && !refreshAged && hit != null && sizeOfValue(hit.value) >= minSize) {
             if (now - hit.at < ttlOf(kind)) {
                 hits.incrementAndGet()
                 return ret(key, hit.value as Result<T>, hit.meta(fromCache = true))
@@ -470,7 +486,7 @@ class RepoCache(
         // 走到这里但 `hit != null` ⇒ 内存里那条**条数不够**（见 [get] 的 minSize）：不是命中，
         // 但也不能把它删掉——磁盘/网络都失败时还要拿它顶一下（冷路径的失败兜底读 `mem[key]`）。
 
-        if (codec != null && (!retryPeers || hit == null)) {
+        if (codec != null && !refreshAged && (!retryPeers || hit == null)) {
             // 磁盘读也切到 os-local：审计实测一次分时文件冷读要 29–39ms（NAS 元数据 + 页缓存未热），
             // 它发生在哪个线程上，那个线程就白等 30ms（原先落在 DefaultDispatcher，正好是渲染算力池）。
             val disk = kotlinx.coroutines.withContext(com.ceres.data.perf.Pools.local) { readDisk(key, kind, codec) }
@@ -490,7 +506,8 @@ class RepoCache(
                 val e = Entry(kind, disk.at, Result.Ok(aged) as Any, estBytes(kind, aged as Any),
                     leg = disk.leg, tier = disk.tier, fetchedAt = disk.fetchedAt)
                 synchronized(lock) { putLocked(key, e) }
-                if (!retryPeers) {
+                refreshAged = awaitAgedQuotes && now - disk.at > DISK_STALE_MS
+                if (!retryPeers && !refreshAged) {
                     scheduleRefresh(key, kind, codec, tag, disk.at, fetch)
                     return ret(key, Result.Ok(aged), e.meta(fromCache = true))
                 }
@@ -517,7 +534,17 @@ class RepoCache(
                 // 冷路径统一切到 os-net：fetch 内部全是阻塞 HTTP（HttpURLConnection），
                 // 如果调用方在主线程/渲染线程上，直接调就会卡帧。命中/磁盘/单飞路径**不切线程**，
                 // 所以"内存命中"仍然是 0 次调度的 0.1ms 级。
-                kotlinx.coroutines.withContext(fetchDispatcher) { fetch() }
+                if (!refreshAged) kotlinx.coroutines.withContext(fetchDispatcher) { fetch() }
+                else {
+                    // 阻塞 HTTP 不能靠取消 withContext 限时；仅限前台等待，留出首屏 1500ms 预算余量。
+                    val request = scope.async(fetchDispatcher) { fetch() }
+                    try {
+                        kotlinx.coroutines.withTimeoutOrNull(1_200L) { request.await() }
+                            ?: Result.Err("休市行情刷新超时")
+                    } finally {
+                        request.cancel()
+                    }
+                }
             } catch (t: Throwable) {
                 // R4 B-04：`CancellationException` 不是"取数失败"——它是**调用方不要了**
 
@@ -541,6 +568,7 @@ class RepoCache(
                             leg = tag.leg, tier = tag.tier, fetchedAt = tag.fetchedAt)
                         putLocked(key, e!!)
                     }
+                    if (refreshAged) mine.complete(Result.Ok(stamped))
                     return ret(key, Result.Ok(stamped), e!!.meta(fromCache = true))
                 }
             } else {

@@ -20,9 +20,8 @@ object SnapshotBank {
     @Volatile private var hits: Long = 0
     @Volatile private var misses: Long = 0
 
-    /** 是否交易时段（与 `screenMemoTtl` / `QuantMemo.ttlMs` 同一判据：交易日 09:15–15:05）。 */
-    fun isTradingWindow(c: MarketClock.ClockNow): Boolean =
-        c.isTradeDay && c.minutes in 9 * 60 + 15..15 * 60 + 5
+    /** 是否交易时段（与 `screenMemoTtl` / `QuantMemo.ttlMs` 同一判据，统一委托 `MarketClock.isTradingWindow`）。 */
+    fun isTradingWindow(c: MarketClock.ClockNow): Boolean = MarketClock.isTradingWindow(c)
 
     /** 「最近一场收盘」的交易日：交易日 15:00 之后算今天，否则退回上一交易日。 */
     fun closeSessionOf(c: MarketClock.ClockNow): String =

@@ -68,6 +68,18 @@ class CeresApp : Application() {
         // 内置免费大模型目录（方案 D）：启动后在后台线程检查 12h 更新窗口，不阻塞主线程；
         // 失败按 15/30/60/120/240 分钟重试，状态持久化在 WatchlistStorage.kv（见 FreeLlmCatalog）。
         runCatching { com.ceres.ui.analysis.FreeLlmCatalog.warmUp() }
+
+        // 日历页（TTL 7 天，失败静默降级到内置表/旧缓存）。两者都走后台 IO。
+        runCatching {
+            val year = com.ceres.data.clock.MarketClock.todayKey().take(4).toIntOrNull() ?: 2026
+            statusScope.launch {
+                runCatching {
+                    com.ceres.data.clock.MarketClock.warmUp("$year-01-01", "${year + 1}-12-31", budgetMs = 120_000L)
+                }.onFailure { RuntimeLog.warn("CALENDAR", "月历预热失败：${it.message}") }
+                runCatching { com.ceres.data.clock.MarketCalendarOnline.warmUp() }
+                    .onFailure { RuntimeLog.warn("CALENDAR", "港美在线日历预热失败：${it.message}") }
+            }
+        }
         com.ceres.data.perf.StartupSignal.mark("app.onCreate.end")
     }
 

@@ -8,6 +8,7 @@ import com.ceres.data.PeerRetry
 import com.ceres.data.Quote
 import com.ceres.data.Result
 import com.ceres.data.SwitchableRepository
+import com.ceres.data.boardsOfForUi
 import com.ceres.ui.component.marketTag
 import kotlinx.coroutines.withContext
 
@@ -45,7 +46,7 @@ private val bkCode = Regex("BK[0-9]{4,}")
 private val cnMember = Regex("[01]\\.[0-9]{6}")
 
 private suspend fun queryPeers(repo: MarketRepository, secid: String): MetricsPeers {
-    val boards = when (val r = repo.boardsOf(secid)) {
+    val boards = when (val r = boardsOfForUi(repo, secid)) {
         is Result.Ok -> r.value
         is Result.Err -> return MetricsPeers(peersNote = PeersNote.LookupFailed(peerFailure(r.message)))
     }

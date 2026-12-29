@@ -555,7 +555,7 @@ private suspend fun loadHeatmap(
     coroutineScope {
         // 先问快照簿：能复用就 0 请求返回（并带上"取自 HH:mm"）
         val clock = runCatching { com.ceres.data.clock.MarketClock.now() }.getOrNull()
-        val trading = clock != null && clock.isTradeDay && clock.minutes in 9 * 60 + 15..15 * 60 + 5
+        val trading = clock != null && com.ceres.data.clock.MarketClock.isTradingWindow(clock)
         // 页面级磁盘快照（第三层）：冷启时 HeatBook 是空的，而 RepoCache 那条路要读 1 + 48 个文件
 
         // 上一屏灌进快照簿，随后仍走 `reuse()` 的同一套判据 —— 所以它只可能省"读 49 个文件"，

@@ -1061,6 +1061,7 @@ private fun OsTrackCanvas(startFrac: Float, endFrac: Float) {
     val trackColor = MaterialTheme.colorScheme.surfaceVariant
     val activeColor = MaterialTheme.colorScheme.primary
     val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
+    // ui-size-ok: 轨道槽高 = 拇指直径 24dp（见 QuantThumb.size(24.dp)）；触控高度由 M3 Slider 外层保证
     Canvas(Modifier.fillMaxWidth().height(24.dp)) {
         val y = size.height / 2f
         val h = 4.dp.toPx()

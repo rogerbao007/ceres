@@ -115,8 +115,12 @@ fun clockText(state: MarketClock.SessionState): String {
 }
 
 /** 表盘中心的短文案：交易中给"交易中"，其余给短标签（照样是七档，不合并成"休市"）。 */
-fun dialLabel(state: MarketClock.SessionState): String =
-    if (state.session == MarketClock.Session.TRADING) "交易中" else shortLabel(state)
+fun dialLabel(state: MarketClock.SessionState): String = when {
+    // 表外年份（日历未核实）不许说"交易中"——那是在猜；统一给"日历未确认"
+    state.clock.daySource == MarketClock.DaySource.WEEKDAY_FALLBACK -> "日历未确认"
+    state.session == MarketClock.Session.TRADING -> "交易中"
+    else -> shortLabel(state)
+}
 
 fun shortLabel(state: MarketClock.SessionState): String {
     val label = state.label
@@ -126,7 +130,9 @@ fun shortLabel(state: MarketClock.SessionState): String {
 
 /** 需要额外说明时返回一行小字（当前只有"日历未确认"）。 */
 fun sessionNote(state: MarketClock.SessionState): String? =
-    if (state.session == MarketClock.Session.NON_TRADE_DAY && state.label.contains("未确认")) "日历未确认" else null
+    if (state.clock.daySource == MarketClock.DaySource.WEEKDAY_FALLBACK ||
+        (state.session == MarketClock.Session.NON_TRADE_DAY && state.label.contains("未确认"))
+    ) "日历未确认" else null
 
 /**
  * 药丸文字。
@@ -144,8 +150,14 @@ fun sessionText(
     // 非 A 股市场在前面挂两个字的市场简称：紧式药丸在标题栏只有 ~96dp，
     // 「美东 · 交易中 1h05m」刚好放得下，而「交易中 1h05m」放在美股页会被读成北京时间。
     val zonePrefix = if (market == MarketClock.ClockMarket.CN) "" else market.shortZoneLabel() + " · "
+    // 表外年份（日历未核实）：**整句短路**成"日历未确认"，不再拼"交易中 · 距收盘 Nm / 距开盘 Nm / 开盘"。
+    // 那些倒计时全是按"周一~周五即交易日"猜出来的，界面不能说得那么肯定。
+    if (state.clock.daySource == MarketClock.DaySource.WEEKDAY_FALLBACK) {
+        return zonePrefix + "日历未确认"
+    }
     val label = zonePrefix + shortLabel(state)
-    val next = nextTradeDay ?: runCatching { MarketClock.nextTradeDay(state.clock.date) }.getOrNull()
+    // 下一次交易日按**本市场**日历（港美假日表 ≠ A 股）；期货还要先看今晚有没有夜盘。
+    val next = nextTradeDay ?: runCatching { MarketClock.nextTradeDay(state.clock.date, market) }.getOrNull()
     val countdown = state.minutesToNextEvent
     val profile = MarketClock.profile(market)
     // 开盘时刻按市场取（美股 09:30、港股 09:30、期货 09:00），别一律写 09:30
@@ -173,6 +185,15 @@ fun sessionText(
             if (next == null) {
                 label + " · 等待开盘"
             } else {
+                // 期货日盘收盘后到夜盘开盘前（15:00–21:00）：下一场是**今晚 21:00 夜盘**，
+                // 不是"明日 09:00 开盘"（2026-12-28 1-5 / D17）。
+                val nightStart = profile.nightSessions.firstOrNull()?.first
+                val futNight = market == MarketClock.ClockMarket.FUT && nightStart != null &&
+                    state.clock.minutes >= profile.sessions.last().last + 1 && state.clock.minutes < nightStart
+                if (futNight) {
+                    val nightClock = "%02d:%02d".format(nightStart!! / 60, nightStart % 60)
+                    return if (compact) "$label · 今晚 $nightClock" else "$label · 今晚 $nightClock 夜盘"
+                }
                 val prefix = openingPrefix(
                     today = state.clock.date,
                     nextTradeDay = next,

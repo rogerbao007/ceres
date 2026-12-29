@@ -411,14 +411,14 @@ class EastmoneyRepository(
         val openNow = MarketClock.sessionState().isOpen
         if (!openNow) closedMemo.get(memoKey, memoNow, CLOSED_MEMO_TTL_MS)?.let { return it }
         if (ids.size <= QUOTE_CHUNK) {
-            val r = cache.get("quotes:" + ids.joinToString(","), CacheKind.QUOTES, CacheCodecs.quotes) {
+            val r = cache.quoteRows(memoKey, CacheKind.QUOTES, !openNow) {
                 quotesUncached(ids)
             }
             // 归一化放在缓存**外面**：这样老缓存里的脏口径（转债张/手、指数量纲）也会被修正，
 
             val out = r.normalized()
             (out as? Result.Ok)?.value?.let { resident.putQuotes(it) }
-            if (!openNow && out is Result.Ok) closedMemo.put(memoKey, memoNow, out)
+            if (!openNow && out is Result.Ok && out.value.none { it.stale }) closedMemo.put(memoKey, memoNow, out)
             return out
         }
         val chunks = ids.sorted().chunked(QUOTE_CHUNK)
@@ -428,7 +428,7 @@ class EastmoneyRepository(
         val parts = coroutineScope {
             chunks.map { c ->
                 async(ioDispatcher) {
-                    cache.get("quotes:" + c.joinToString(","), CacheKind.QUOTES, CacheCodecs.quotes) {
+                    cache.quoteRows("quotes:" + c.joinToString(","), CacheKind.QUOTES, !openNow) {
                         quotesUncached(c)
                     }
                 }
@@ -456,7 +456,7 @@ class EastmoneyRepository(
         }
         if (ordered.isNotEmpty()) {
             val ok = Result.Ok(ordered)
-            if (!openNow) closedMemo.put(memoKey, memoNow, ok)
+            if (!openNow && ordered.none { it.stale }) closedMemo.put(memoKey, memoNow, ok)
             return ok
         }
         return Result.Err("quotes failed: " + errs.joinToString("; "))
@@ -1516,7 +1516,7 @@ class EastmoneyRepository(
         // 代价是每次一次新浪请求（实测 ~200ms），榜单页 30s 刷新一次完全可接受。
         // 真要省这次请求，得让 `Cache.kt` 的 quote 编解码多吃一个字段 —— 那是 perf 的文件，留给 lead 指派。
         if (kind == RankKind.NET_INFLOW) return rankUncached(kind, n)
-        return cache.get("rank:$kind:$n", CacheKind.RANK, CacheCodecs.quotes) { rankUncached(kind, n) }
+        return cache.quoteRows("rank:$kind:$n", CacheKind.RANK, !MarketClock.sessionState().isOpen) { rankUncached(kind, n) }
     }
 
     private fun rankUncached(kind: RankKind, n: Int): Result<List<Quote>> {
@@ -2292,7 +2292,7 @@ class EastmoneyRepository(
     fun currentTradingDate(): String = tradingDate()
 
     /** push2ex 只认真实交易日；09:00 前它里面还是上一个交易日的池子。 */
-    private fun tradingDate(): String = com.ceres.data.clock.MarketClock.sessionTradingDate()
+    private fun tradingDate(): String = com.ceres.data.clock.MarketClock.dataSourceDay()
 
     // ----------------------------------------------------------------- capital
 

@@ -552,8 +552,14 @@ class LocalDbService(
                 ioFailed++
                 continue
             }
-            val raw = (rawRes as com.ceres.data.Result.Ok).value
-            val qfq = (qfqRes as com.ceres.data.Result.Ok).value
+            val rawAll = (rawRes as com.ceres.data.Result.Ok).value
+            val qfqAll = (qfqRes as com.ceres.data.Result.Ok).value
+            // 2026-12-29 修复：盘中当日那根未定稿，raw/qfq 是两次独立请求，之间价格一跳 close 就对不上
+            // → AdjFit.maxDevOf 判"拟合不收敛"→ 整只票因子写不进去（实测 11:00 巡检 rows=0）。
+            // 因子只对定稿日负责：先按定稿日过滤，再做长度校验/拟合/记水位。
+            val settled = settledDate()
+            val raw = rawAll.filter { it.date <= settled }
+            val qfq = qfqAll.filter { it.date <= settled }
             // 一份都拿不到、或两份长度对不上：都算"这只票现在没有可比的数据"，不是我们的失败。
             // 注意**不写任何因子行** —— 一条探针（FactorWatermarkProbe [5]）钉着这条：
             // 拿不到数据却写了水位，等于把"没检查过"伪装成"已检查到最新"。

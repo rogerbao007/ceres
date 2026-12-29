@@ -112,6 +112,19 @@ object MarketClock {
         val daySource: DaySource,
     ) {
         val hhmm: String get() = hhmmss.substring(0, 5)
+
+        /**
+         * 当日零点起的秒数（`00:00:00` → 0、`15:05:00` → 54300）。
+         *
+         * 按 [hhmmss]（市场时区的 `HH:mm:ss`）解析，**不由分钟数乘 60 算**——那样会把秒丢掉，
+         * 收盘缓冲之类的左闭右开边界就判不准（15:05:00 与 15:04:59 必须是两个结果）。
+         */
+        val secOfDay: Int
+            get() {
+                val p = hhmmss.split(':')
+                if (p.size != 3) return minutes * 60
+                return ((p[0].toIntOrNull() ?: 0) * 60 + (p[1].toIntOrNull() ?: 0)) * 60 + (p[2].toIntOrNull() ?: 0)
+            }
     }
 
 
@@ -133,6 +146,12 @@ object MarketClock {
 
         /** 港美交易所**官方公告的假日表**（[HK_HOLIDAYS] / [US_HOLIDAYS]，只含已公告年份）。 */
         MARKET_TABLE,
+
+        /**
+         * 港美交易所**官方日历页在线源**（[MarketCalendarOnline]，TTL 内有效）。
+         * 优先级最高：在线权威 > 内置表 > WEEKDAY_FALLBACK。
+         */
+        ONLINE,
     }
 
     /** 现在的市场时钟（Asia/Shanghai，不看设备时区）。 */
@@ -156,10 +175,28 @@ object MarketClock {
         )
     }
 
-    /** 由 `yyyy-MM-dd` + 分钟数造一个时钟（不需要真实时刻，探针/单测专用）。 */
-    fun at(date: String, minutes: Int, second: Int = 0): ClockNow {
-        val millis = parseDash(date) + minutes * 60_000L + second * 1_000L
-        return at(millis)
+    /**
+     * 由 `yyyy-MM-dd` + 分钟数造一个时钟（不需要真实时刻，探针/单测专用）。
+     *
+     * [market] 决定**按哪个市场的时区**解释日期与时刻：不传 = CN（老行为）；美股/港股/期货必须传，
+     * 否则「纽约 09:30」会被当成上海 09:30（差 12–13 小时，夏令时还差一小时）。
+     * 用 `Calendar` 字段赋值而不是"零点毫秒 + 分钟×60000"，这样夏令时切换日也对（2026-03-08 纽约 09:30
+     * 必须是 EDT 的 13:30 UTC，不是 EST 的 14:30 UTC）。
+     */
+    fun at(date: String, minutes: Int, second: Int = 0, market: ClockMarket = ClockMarket.CN): ClockNow {
+        val zone = profile(market).zone
+        val p = date.trim().split('-')
+        require(p.size == 3) { "date must be yyyy-MM-dd: $date" }
+        val cal = Calendar.getInstance(zone).apply { clear() }
+        cal.set(
+            p[0].toInt(),
+            p[1].toInt() - 1,
+            p[2].toInt(),
+            minutes / 60,
+            minutes % 60,
+            second.coerceIn(0, 59),
+        )
+        return at(cal.timeInMillis, market)
     }
 
     /**
@@ -284,9 +321,19 @@ object MarketClock {
         val nightNote: String? = null,
 
         val nightSessions: List<IntRange> = emptyList(),
+        /** 收盘后的判定缓冲（分钟）：收盘时刻起 `[close, close + settle)` 内仍算"刚收盘、可判定"。 */
+        val settleMinutes: Int = 5,
     ) {
         val zone: TimeZone get() = TimeZone.getTimeZone(market.zoneId)
         val totalMinutes: Int get() = sessions.sumOf { it.last - it.first + 1 }
+
+        /**
+         * 收盘的分钟数，**开区间终点**：CN=900（15:00）、HK=960（16:00）、US=960（纽约 16:00）、FUT=900（15:00）。
+         *
+         * 注意它与 [sessions] 的闭区间末差 1（`sessions.last().last` 是 899 / 959）。
+         * 需要"收盘时刻"的地方（收盘缓冲、今日有效期）一律用它，不要拿 `sessions.last().last` 当收盘分钟。
+         */
+        val lastCloseMinute: Int get() = sessions.last().last + 1
 
         companion object {
             /** A 股：09:15–09:25 集合竞价、09:30–11:30、13:00–15:00，日历=交易所月历。 */
@@ -304,14 +351,14 @@ object MarketClock {
                 // 港股的公众假期与 A 股不同（佛诞、重阳、圣诞…），tushare 的 trade_cal 也只覆盖
                 // SSE/SZSE/CFFEX/SHFE/CZCE/DCE/INE，没有 HKEX。所以这里用港交所通告的官方假期表
                 // （[HK_HOLIDAYS]，只含已公告年份）；表外年份老实退 WEEKDAY_FALLBACK 并在界面说明。
-                calendarLabel = "港交所官方假期表（已公告年份）+ 周末",
+                calendarLabel = "港交所官方日历（在线，TTL 7 天）+ 内置假期表 + 周末",
             )
             /** 美股：09:30–16:00 纽约时间连场，无午休。 */
             val US = MarketProfile(
                 ClockMarket.US,
                 sessions = listOf(9 * 60 + 30 until 16 * 60),
                 auction = null,
-                calendarLabel = "NYSE 官方假日表（2026–2028）+ 周末",
+                calendarLabel = "NYSE 官方日历（在线，TTL 7 天）+ 内置假日表 + 周末",
             )
             /** 期货：日盘 09:00–10:15、10:30–11:30、13:30–15:00；夜盘 21:00–次日 02:30。 */
             val FUT = MarketProfile(
@@ -341,8 +388,9 @@ object MarketClock {
      * 把任意时刻换算成**指定市场**的时钟。
      *
      * 与 [at] 的区别只有时区：CN 走 `Asia/Shanghai`，US 走 `America/New_York`。
-     * 非 CN 市场的"是否交易日"只用"该时区的周一~周五"（我们确实没有港美日历），
-     * 并在 [ClockNow.daySource] 里标 `WEEKDAY_FALLBACK`——比拿 A 股节假日判美股诚实。
+     * 非 CN 市场的"是否交易日"按该市场日历：官方在线日历（[MarketCalendarOnline]，TTL 7 天）
+     * > 官方内置假日表 > 表外年份退回"该时区周一~周五"（在 [ClockNow.daySource] 里标
+     * `WEEKDAY_FALLBACK`——比拿 A 股节假日判美股诚实）。
      */
     fun at(epochMillis: Long, market: ClockMarket): ClockNow {
         if (market == ClockMarket.CN) return at(epochMillis)
@@ -426,35 +474,149 @@ object MarketClock {
         )
     }
 
+    // ---------------------------------------------------------------- 收盘时刻（今日有效期）
+
+    /**
+     * `nowMs` 之后**最近的"本市场收盘时刻"**（毫秒）——「只今日有效」的到期点问它。
+     *
+     * 不能写成"UTC 日界 + 15 小时"（旧 `PriceAlert.endOfTradingDay` 就是这么做的，北京时区下
+     * 到期点落在 23:00 而不是 15:00）；也不能固定用上海时区（美股 16:00、期货夜盘 02:30）。
+     *
+     * 规则：
+     * - 交易日且还没收盘 → 这一场收盘：CN/HK/US = 当日 `lastCloseMinute`；FUT 日盘 = 15:00；
+     * - 已收盘 / 非交易日 → 下一个交易日的收盘（按该市场日历）；
+     * - FUT：15:00–21:00 与 21:00–24:00 都指向"次日 02:30"（今晚夜盘收盘）；
+     *   00:00–02:30 指向当日 02:30；02:30–08:59 的交易日指向当日 15:00。
+     * - 港美用各自时区，夏令时由 `Calendar` 处理（不会出现"北京 16:00 = 纽约 03:00"）。
+     */
+    fun nextCloseAt(market: ClockMarket, nowMs: Long = System.currentTimeMillis()): Long {
+        val prof = profile(market)
+        val c = at(nowMs, market)
+        val sec = c.secOfDay
+        val closeSec = closeMinuteOn(c.date, market) * 60
+        if (market == ClockMarket.FUT) {
+            val nightStartSec = prof.nightSessions.first().first * 60
+            val nightEndSec = (prof.nightSessions.last().last + 1) * 60
+            val nightEndToday = nightEndOf(c.date, prof, 0)
+            val nightEndTomorrow = nightEndOf(c.date, prof, 1)
+            return when {
+                sec >= nightStartSec -> nightEndTomorrow
+                sec < nightEndSec && c.isTradeDay -> nightEndToday
+                sec >= closeSec && sec < nightStartSec && c.isTradeDay -> nightEndTomorrow
+                c.isTradeDay && nowMs < closeAt(c.date, market) -> closeAt(c.date, market)
+                else -> closeAt(nextTradeDay(c.date, market), market)
+            }
+        }
+        val todayClose = closeAt(c.date, market)
+        return if (c.isTradeDay && nowMs < todayClose) todayClose
+        else closeAt(nextTradeDay(c.date, market), market)
+    }
+
+    /** 某天该市场收盘的时刻（按市场时区；用 Calendar 字段赋值，夏令时日也对）。 */
+    private fun closeAt(date: String, market: ClockMarket): Long {
+        val prof = profile(market)
+        val m = closeMinuteOn(date, market)
+        val p = date.trim().split('-')
+        require(p.size == 3) { "date must be yyyy-MM-dd: $date" }
+        val cal = Calendar.getInstance(prof.zone).apply { clear() }
+        cal.set(p[0].toInt(), p[1].toInt() - 1, p[2].toInt(), m / 60, m % 60, 0)
+        return cal.timeInMillis
+    }
+
+    /** 夜盘收盘时刻（`dayOffset` 天之后的 02:30，市场时区 = 上海）。 */
+    private fun nightEndOf(date: String, prof: MarketProfile, dayOffset: Int): Long {
+        val endMin = prof.nightSessions.last().last + 1
+        val p = date.trim().split('-')
+        val cal = Calendar.getInstance(prof.zone).apply { clear() }
+        cal.set(p[0].toInt(), p[1].toInt() - 1, p[2].toInt(), 0, 0, 0)
+        cal.add(Calendar.DAY_OF_MONTH, dayOffset)
+        cal.set(Calendar.HOUR_OF_DAY, endMin / 60)
+        cal.set(Calendar.MINUTE, endMin % 60)
+        return cal.timeInMillis
+    }
+
     /** 现在的开市状态（默认 A 股，UI 不用一次全改）。 */
     fun sessionState(market: ClockMarket = ClockMarket.CN): SessionState = sessionState(now(market), market)
 
+    // ---------------------------------------------------------------- 细粒度阶段（后台唯一判定）
+
+
+    enum class MarketPhase {
+        PRE_OPEN, CALL_AUCTION, AUCTION_GAP, TRADING, CLOSING_AUCTION, LUNCH_BREAK, AFTER_HOURS, CLOSED, NON_TRADE_DAY,
+    }
+
+    /** 某时刻在某市场的阶段（唯一入口，所有"现在算不算交易中/可判定"都从这里派生）。 */
+    fun phase(clock: ClockNow, market: ClockMarket = ClockMarket.CN): MarketPhase {
+        val prof = profileOn(clock.date, market)
+        val m = clock.minutes
+        if (!clock.isTradeDay) return MarketPhase.NON_TRADE_DAY
+        val nightRange = prof.nightSessions.firstOrNull { m in it.first..it.last }
+        if (nightRange != null) return MarketPhase.TRADING
+        val auction = prof.auction
+        if (auction != null && m < auction.first) return MarketPhase.PRE_OPEN
+        if (auction != null && m in auction.first until auction.last + 1) return MarketPhase.CALL_AUCTION
+        if (auction != null && m > auction.last && m < prof.sessions.first().first) return MarketPhase.AUCTION_GAP
+        if (prof.sessions.any { m in it.first..it.last }) return MarketPhase.TRADING
+        if (isInGap(prof, m)) return MarketPhase.LUNCH_BREAK
+        if (prof.nightSessions.isNotEmpty() && m > prof.nightSessions.last().last && m < prof.sessions.first().first) {
+            return if (m < NIGHT_TAIL_CLOSED_MIN) MarketPhase.CLOSED else MarketPhase.PRE_OPEN
+        }
+        if (m < prof.sessions.first().first) return MarketPhase.PRE_OPEN
+        return MarketPhase.CLOSED
+    }
+
+    /** 连续竞价中（唯一"开市"口径，骨架/药丸用）。 */
+    fun isOpen(p: MarketPhase): Boolean = p == MarketPhase.TRADING
+
+    /** 报价可能在动：集合竞价 / 待开盘空档 / 连续竞价（/ 收盘竞价）。 */
+    fun isLiveQuote(p: MarketPhase): Boolean =
+        p == MarketPhase.CALL_AUCTION || p == MarketPhase.AUCTION_GAP ||
+            p == MarketPhase.TRADING || p == MarketPhase.CLOSING_AUCTION
+
+    /**
+     * 收盘缓冲：仅 `phase == CLOSED` 且秒级 `[收盘, 收盘 + settleMinutes)`（左闭右开）。
+     *
+     * 秒级而不是分钟级：15:04:59 与 15:05:00 必须两个结果。
+     */
+    fun isSettling(clock: ClockNow, market: ClockMarket = ClockMarket.CN): Boolean {
+        if (phase(clock, market) != MarketPhase.CLOSED) return false
+        // 半日市（HK 12:00 / US 13:00）的收盘缓冲从早收时刻起算，不能按常规收盘
+        val closeSec = closeMinuteOn(clock.date, market) * 60
+        val sec = clock.secOfDay
+        return sec >= closeSec && sec < closeSec + profile(market).settleMinutes * 60
+    }
+
+    /** "这一屏数据会变"的窗口：竞价/盘中/午休/收盘缓冲（旧 09:15–15:05 的口径，终点收到 15:05:00）。 */
+    fun isTradingWindow(clock: ClockNow, market: ClockMarket = ClockMarket.CN): Boolean {
+        val p = phase(clock, market)
+        return isLiveQuote(p) || p == MarketPhase.LUNCH_BREAK || isSettling(clock, market)
+    }
+
+    /** 预警可判定：竞价/盘中（含收盘竞价）＋收盘缓冲（含期货夜盘尾段修正）。 */
+    fun canAlert(clock: ClockNow, market: ClockMarket = ClockMarket.CN): Boolean {
+        val p = phase(clock, market)
+        return isLiveQuote(p) || isSettling(clock, market)
+    }
+
     /** 指定时刻的开市状态（探针用）。[market] 决定时段表；[clock] 必须来自同一市场时区。 */
     fun sessionState(clock: ClockNow, market: ClockMarket = ClockMarket.CN): SessionState {
-        val prof = profile(market)
+        // 半日市按早收截断时段表（HK 只有上午、US 13:00 收盘）；常规日与 profile(market) 完全相同
+        val prof = profileOn(clock.date, market)
         val m = clock.minutes
-        val day = clock.isTradeDay
-        val inAuction = prof.auction?.let { m in it.first until it.last + 1 } ?: false
         val nightRange = prof.nightSessions.firstOrNull { m in it.first..it.last }
-        val session = when {
-            !day -> Session.NON_TRADE_DAY
-            nightRange != null -> Session.TRADING
-            // 集合竞价之前（港股/美股/期货没有集合竞价这一段，直接从 00:00 算"未开盘"）
-            prof.auction != null && m < prof.auction.first -> Session.PRE_OPEN
-            inAuction -> Session.CALL_AUCTION
-            prof.auction != null && m > prof.auction.last && m < prof.sessions.first().first -> Session.AUCTION_GAP
-            prof.sessions.any { m in it.first..it.last } -> Session.TRADING
-            // 相邻两段之间的空档＝午休（CN 11:30–13:00、HK 12:00–13:00、期货 10:15–10:30 / 11:30–13:30）
-            isInGap(prof, m) -> Session.LUNCH_BREAK
-            // 夜盘收完到日盘开盘之前：02:30–08:30 算"已收盘"，08:30 之后才算"未开盘"
-            nightRange == null && prof.nightSessions.isNotEmpty() &&
-                m > prof.nightSessions.last().last && m < prof.sessions.first().first ->
-                if (m < NIGHT_TAIL_CLOSED_MIN) Session.CLOSED else Session.PRE_OPEN
-            m < prof.sessions.first().first -> Session.PRE_OPEN
-            else -> Session.CLOSED
+        // 七态由细粒度 phase 映射而来（不再在这里重算一套边界）
+        val session = when (phase(clock, market)) {
+            MarketPhase.NON_TRADE_DAY -> Session.NON_TRADE_DAY
+            MarketPhase.PRE_OPEN -> Session.PRE_OPEN
+            MarketPhase.CALL_AUCTION -> Session.CALL_AUCTION
+            MarketPhase.AUCTION_GAP -> Session.AUCTION_GAP
+            MarketPhase.TRADING, MarketPhase.CLOSING_AUCTION -> Session.TRADING
+            MarketPhase.LUNCH_BREAK -> Session.LUNCH_BREAK
+            MarketPhase.AFTER_HOURS, MarketPhase.CLOSED -> Session.CLOSED
         }
-        val label = when (session) {
-            Session.NON_TRADE_DAY -> if (clock.daySource == DaySource.WEEKDAY_FALLBACK) "非交易日（日历未确认）" else "非交易日"
+        val unverified = clock.daySource == DaySource.WEEKDAY_FALLBACK
+        val baseLabel = when (session) {
+            Session.NON_TRADE_DAY -> if (unverified) "非交易日（日历未确认）" else "非交易日"
             Session.PRE_OPEN -> "未开盘"
             Session.CALL_AUCTION -> "集合竞价"
             Session.AUCTION_GAP -> "待开盘"
@@ -463,6 +625,9 @@ object MarketClock {
             Session.LUNCH_BREAK -> if (market == ClockMarket.FUT) "小节休息" else "午间休市"
             Session.CLOSED -> "已收盘"
         }
+        // 表外年份的工作日（日历未核实）：**不许**说"交易中/未开盘/已收盘"——那是在猜。
+        // 数据抓取仍按 phase/session 进行（否则整屏没数据），但界面文案必须诚实（sessionText 同口径短路）。
+        val label = if (unverified && session != Session.NON_TRADE_DAY) "日历未确认" else baseLabel
         val elapsed = if (nightRange != null) nightElapsed(prof, m) else elapsedMinutes(prof, m)
         val next = when (session) {
             Session.TRADING -> if (nightRange != null) nightRemaining(prof, m) else nextBoundaryAfter(prof, m)?.minus(m)
@@ -549,12 +714,26 @@ object MarketClock {
      * 为什么是 09:00 而不是 09:30：涨停池/涨跌家数在 09:15 集合竞价就开始报数，
      * 但 09:00 之前源里还全是昨天的数据（实测 push2ex 09:00 前仍返回前一交易日）。
      */
-    fun sessionTradingDate(): String = sessionTradingDate(now())
+    fun dataSourceDay(): String = dataSourceDay(now())
 
-    /** [sessionTradingDate] 的显式版：给定一个时钟，返回它对应的交易日（探针用）。 */
-    fun sessionTradingDate(c: ClockNow): String {
+    /** [dataSourceDay] 的显式版：给定一个时钟，返回它对应的交易日（探针用）。 */
+    fun dataSourceDay(c: ClockNow): String = sessionDateFrom(c, 9 * 60)
+
+    /** 旧名（2026-12-28 改名）：名字把「数据源按哪天取」说成了「当前交易日」，容易和
+     *  [quoteSessionDate]（09:15 换场）/[sessionTradingDay]（按市场、首段开盘换）混用。只留别名，不再新增调用。 */
+    @Deprecated("改名：dataSourceDay()；三套日语义见 docs/time-logic-map.md")
+    fun sessionTradingDate(): String = dataSourceDay()
+
+    /** 旧名（见上）。 */
+    @Deprecated("改名：dataSourceDay(c)；三套日语义见 docs/time-logic-map.md")
+    fun sessionTradingDate(c: ClockNow): String = dataSourceDay(c)
+
+
+    fun quoteSessionDate(c: ClockNow): String = sessionDateFrom(c, AUCTION_OPEN)
+
+    private fun sessionDateFrom(c: ClockNow, switchMinute: Int): String {
         var millis = c.epochMillis
-        if (!c.isTradeDay || c.minutes < 9 * 60) {
+        if (!c.isTradeDay || c.minutes < switchMinute) {
             // 两种情况都是"今天还没有可用的当日数据"：先退一天，再一路退回最近的交易日
             millis -= DAY_MS
             // 最多往前找 40 天（国庆 9 天 + 春节 9 天 + 周末，40 天足够）
@@ -620,7 +799,8 @@ object MarketClock {
      *
      * **不能复用 [isTradeDay]**：它查的是深交所月历 + A 股节假日表，拿 A 股的假日去挡港股/美股
      * 会把"港股佛诞日正常开盘、A 股春节休市"这类天判反（2026-12-04 就是这条路径上的第二个坑）。
-     * 港美我们确实没有日历，就老实按"该时区周一~周五"退，与 [at] 里 `isTradeDay` 的口径一致。
+     * 港美走各自官方日历（在线 > 内置表 > 表外年份退回该时区周一~周五），
+     * 与 [at] 里 `isTradeDayIn` 的口径一致。
      */
     private fun prevTradeDayMarket(date: String, market: ClockMarket): String {
         val prof = profile(market)
@@ -641,6 +821,8 @@ object MarketClock {
         val dow = cal.get(Calendar.DAY_OF_WEEK)
         if (dow == Calendar.SATURDAY || dow == Calendar.SUNDAY) return false
         val ymd8 = date.replace("-", "")
+        // 在线权威（TTL 内）：覆盖到的年份以官方页为准（含 2028/2029 这类内置表没有的年份）
+        MarketCalendarOnline.isHoliday(market, ymd8)?.let { return !it }
         return !holidaysOf(market).contains(ymd8)
     }
 
@@ -652,6 +834,7 @@ object MarketClock {
         val dow = cal.get(Calendar.DAY_OF_WEEK)
         if (dow == Calendar.SATURDAY || dow == Calendar.SUNDAY) return DaySource.WEEKEND
         val ymd8 = date.replace("-", "")
+        if (MarketCalendarOnline.coversYear(market, date.take(4))) return DaySource.ONLINE
         return if (verifiedYearsOf(market).contains(date.take(4)) && !holidaysOf(market).contains(ymd8)) {
             DaySource.MARKET_TABLE
         } else if (holidaysOf(market).contains(ymd8)) {
@@ -673,6 +856,47 @@ object MarketClock {
         else -> emptySet()
     }
 
+    /**
+     * 某天该市场的**收盘分钟数**（`yyyy-MM-dd`；半日市早收：HK 12:00、US 13:00）。
+     *
+     * 优先级：在线权威半日市 > 内置半日市表 > 常规 `lastCloseMinute`。
+     * 只给 HK/US 认半日市；CN/FUT 没有半日市，返回常规收盘。
+     */
+    fun closeMinuteOn(date: String, market: ClockMarket = ClockMarket.CN): Int {
+        val ymd8 = date.replace("-", "")
+        MarketCalendarOnline.shortCloseMinute(market, ymd8)?.let { return it }
+        return shortDaysOf(market)[ymd8] ?: profile(market).lastCloseMinute
+    }
+
+    /** 半日市表（`yyyyMMdd` → 早收分钟；在线权威 > 内置）。只读，供探针/诊断。 */
+    fun shortDays(market: ClockMarket): Map<String, Int> =
+        shortDaysOf(market) + MarketCalendarOnline.shortDays(market)
+
+    private fun shortDaysOf(market: ClockMarket): Map<String, Int> = when (market) {
+        ClockMarket.HK -> HK_SHORT_DAYS
+        ClockMarket.US -> US_SHORT_DAYS
+        else -> emptyMap()
+    }
+
+    /**
+     * 按日期取**有效时段表**：半日市把时段截到早收分钟（`start until closeMin`）。
+     * 常规日直接返回 [profile] 本身（零开销、语义不变）。
+     */
+    private fun profileOn(date: String, market: ClockMarket): MarketProfile {
+        val base = profile(market)
+        val closeMin = closeMinuteOn(date, market)
+        if (closeMin >= base.lastCloseMinute) return base
+        val trimmed = base.sessions.mapNotNull { r ->
+            when {
+                r.first >= closeMin -> null
+                r.last >= closeMin -> r.first until closeMin
+                else -> r
+            }
+        }
+        if (trimmed.isEmpty() || trimmed == base.sessions) return base
+        return base.copy(sessions = trimmed)
+    }
+
     /** 指定时区的格式化（市场时区专用；CN 那套 [fmt] 写死 Asia/Shanghai，别混用）。 */
     private fun fmt(zone: TimeZone, pattern: String, millis: Long): String =
         SimpleDateFormat(pattern, Locale.US).apply { timeZone = zone }.format(Date(millis))
@@ -690,6 +914,24 @@ object MarketClock {
         var guard = 0
         while (guard++ < 40 && !isTradeDay(fmt(DASH, millis))) millis += DAY_MS
         return fmt(DASH, millis)
+    }
+
+    /**
+     * 某天之后的下一个交易日（**按市场日历**，不含当天；`yyyy-MM-dd`）。
+     *
+     * 港美必须走 [isTradeDayIn]（各自官方假日表），不能拿 A 股节假日表去退 ——
+     * 否则港股佛诞、美股感恩节会被跳过或错跳。
+     */
+    fun nextTradeDay(date: String, market: ClockMarket): String {
+        if (market == ClockMarket.CN || market == ClockMarket.FUT) return nextTradeDay(date)
+        val prof = profile(market)
+        val cal = Calendar.getInstance(prof.zone).apply { timeInMillis = parseDash(date, prof.zone) }
+        repeat(40) {
+            cal.add(Calendar.DAY_OF_MONTH, 1)
+            val d = fmt(prof.zone, "yyyy-MM-dd", cal.timeInMillis)
+            if (isTradeDayIn(d, market)) return d
+        }
+        return date
     }
 
     /** 区间内的交易日数（闭区间，`yyyy-MM-dd`）。 */
@@ -735,8 +977,8 @@ object MarketClock {
      * 内置节假日表（**只放已由国务院公告的年份**），格式 `yyyyMMdd`。
      *
      * 与 `EastmoneyRepository.HOLIDAYS`（历史遗留）是同一份数据，但那边只到 2026 年底且不可复用；
-     * 2027 年的安排要到 2026 年底才公布，所以在公布前 [VERIFIED_YEARS] 不含 2027，
-     * 表外年份一律走 [DaySource.WEEKDAY_FALLBACK]，**不猜**。
+     * 2027 年安排已由 2026 年底公告（上证函〔2026〕4229号），故 [VERIFIED_YEARS] 含 2027；
+     * 表外年份（2028 起）仍走 [DaySource.WEEKDAY_FALLBACK]，**不猜**。
      *
      * 权威口径永远是 [ExchangeCalendar]（深交所 `monthList`，含调休），这张表只是网络不通时的下限。
      */
@@ -755,10 +997,24 @@ object MarketClock {
         "20260925",
         // 2026 国庆
         "20261001", "20261002", "20261005", "20261006", "20261007",
+        // 2027 元旦
+        "20270101",
+        // 2027 春节（正月初一 2027-02-06）
+        "20270205", "20270208", "20270209", "20270210", "20270211", "20270212",
+        // 2027 清明
+        "20270405",
+        // 2027 劳动节
+        "20270503", "20270504", "20270505",
+        // 2027 端午
+        "20270609",
+        // 2027 中秋
+        "20270915",
+        // 2027 国庆
+        "20271001", "20271004", "20271005", "20271006", "20271007",
     )
 
     /** 内置表覆盖的年份（表外的年份不当作"已核实"）。 */
-    val VERIFIED_YEARS: Set<String> = setOf("2026")
+    val VERIFIED_YEARS: Set<String> = setOf("2026", "2027")
 
 
     private val HK_HOLIDAYS: Set<String> = setOf(
@@ -782,9 +1038,35 @@ object MarketClock {
         "20261019",
         // 圣诞
         "20261225",
+        // 2027（港交所交易日历页 / 2027 假期表）
+        "20270101", // 元旦
+        "20270208", "20270209", // 农历新年（2/8 为第三个交易日，2/9 为第四个交易日）
+        "20270326", "20270329", // 耶稣受难节 / 复活节翌日
+        "20270405", // 清明翌日
+        "20270513", // 佛诞翌日
+        "20270609", // 端午节
+        "20270701", // 香港特区成立纪念日
+        "20270916", // 中秋翌日
+        "20271001", // 国庆
+        "20271008", // 重阳翌日
+        "20271227", // 圣诞后第一个工作日（12/25 周六、12/26 周日）
     )
 
-
+    /**
+     * 美股休市日（**NYSE 官方 Holidays & Trading Hours 表**，`yyyyMMdd`）。
+     *
+     * 来源：[NYSE Holidays & Trading Hours](https://www.nyse.com/markets/hours-calendars)
+     * （页面明示"All NYSE markets observe U.S. holidays as listed below for 2026, 2027, and 2028"）。
+     *
+     * 三条容易写错的（照官方原文，别按"直觉调休"）：
+     *  - 2026 独立日落在**周六**，所以节日改在 **07-03（周五）** 休市；
+     *  - 2027 的 Juneteenth 落在周六 → **06-18（周五）** 休市；独立日在周日 → **07-05（周一）** 休市；
+     *  - 2028 元旦落在周六 → **不另补休**（官方原文"no New Year's Day holiday is observed"）。
+     *
+     * 只收录"整日休市"；感恩节次日、平安夜那半天（13:00 收盘）**不在表里**——
+     * 半日市是"提前收盘"而不是"休市"，把它当休市会让当天的行情整段消失（比现在更糟）。
+     * 半日市另见 [US_SHORT_DAYS]（2026-12-29 起按时段截断 + 13:00 收盘）。
+     */
     private val US_HOLIDAYS: Set<String> = setOf(
         // 2026
         "20260101", // New Year's Day
@@ -821,8 +1103,39 @@ object MarketClock {
     )
 
     /** 港美假日表各自覆盖的年份（表外年份仍走 WEEKDAY_FALLBACK，并在界面上说明"未确认"）。 */
-    private val HK_VERIFIED_YEARS: Set<String> = setOf("2026")
+    private val HK_VERIFIED_YEARS: Set<String> = setOf("2026", "2027")
     private val US_VERIFIED_YEARS: Set<String> = setOf("2026", "2027", "2028")
+
+    /**
+     * 港股半日市（早收 12:00，下午与收市后时段休市），`yyyyMMdd` → 早收分钟。
+     *
+     * 来源：港交所交易日历页 Notes "On the following trading day, there will be no afternoon
+     * and after-hours trading session for Non-Holiday Trading Exchange Contracts"（2026-12-29 实测）。
+     * 只收这一段；同一页后面的 "Holiday Trading Exchange Contracts - all MSCI Futures" /
+     * "all Currency Futures" 只停收市后时段，**不是**半日市。
+     */
+    private val HK_SHORT_DAYS: Map<String, Int> = mapOf(
+        "20260216" to 12 * 60, // 农历新年前夕
+        "20261224" to 12 * 60, // 平安夜前夕
+        "20261231" to 12 * 60, // 除夕
+        "20270205" to 12 * 60, // 农历新年前夕
+        "20271224" to 12 * 60, // 平安夜前夕
+        "20271231" to 12 * 60, // 除夕
+    )
+
+    /**
+     * 美股半日市（早收 13:00 纽约时间），`yyyyMMdd` → 早收分钟。
+     *
+     * 来源：NYSE Holidays & Trading Hours 正文 "Each market will close early at 1:00 p.m."。
+     * 2026-12-29 页面只列 2027–2029（2026 已下架），内置表按任务核实清单放 2026–2027 三条；
+     * 2028/2029 的早收（2028-07-03、2028-11-24、2029-07-03、2029-11-23、2029-12-24）由
+     * [MarketCalendarOnline] 在线源补上。
+     */
+    private val US_SHORT_DAYS: Map<String, Int> = mapOf(
+        "20261127" to 13 * 60, // 感恩节次日
+        "20261224" to 13 * 60, // 平安夜
+        "20271126" to 13 * 60, // 感恩节次日
+    )
 
     private fun parseDash(date: String): Long {
         val p = date.trim().split('-')
