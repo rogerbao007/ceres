@@ -1,0 +1,165 @@
+name: APK Artifact (verification only)
+
+# 验证用：只构建 + 正式签名 + 上传 workflow artifact；不建 tag、不建 Release、不调用 gh release。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref to build (defaults to the dispatching ref)'
+        required: false
+        type: string
+
+permissions: {}
+
+env:
+  SEED_ID: '20261216-5223'
+  SEED_SHA256: '75e2f32007dd5d390f4e02295a4f5e82b835119fa5a7bac60f2ca4dac1c95a0f'
+  OFFICIAL_CERT_SHA256: '8c697df7adf18c50a5a4a3e84de8354c12d5420a62654f14a4f99f80bebf4c3c'
+
+concurrency:
+  group: apk-artifact-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+      - name: Resolve version from version.properties
+        id: ver
+        run: |
+          set -euo pipefail
+          name=$(awk -F= '/^versionName=/{print $2}' version.properties)
+          code=$(awk -F= '/^versionCode=/{print $2}' version.properties)
+          [[ $name =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]
+          [[ $code =~ ^[1-9][0-9]*$ ]]
+          printf 'name=%s\ncode=%s\n' "$name" "$code" >> "$GITHUB_OUTPUT"
+          echo "Building Ceres ${name} (versionCode ${code}) from ${GITHUB_SHA}"
+      - name: Download pinned seed without checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ $(gh api "repos/$GH_REPO" --jq .private) == true ]]
+          gh release download "seed-$SEED_ID" --pattern 'seed.zip'
+          printf '%s  seed.zip\n' "$SEED_SHA256" | sha256sum --check --strict
+          unzip -tq seed.zip
+      - name: Install verified seed in runner checkout only
+        run: |
+          set -euo pipefail
+          dest="$GITHUB_WORKSPACE/app/src/main/assets/seeddb"
+          mkdir -p "$dest"
+          [[ $(realpath "$dest") == "$dest" ]]
+          python3 -I - "$dest" <<'PY'
+          import os, sys
+          from pathlib import Path
+          dest = Path(sys.argv[1])
+          with (dest / 'seed.zip').open('xb') as out:
+              out.write(Path('seed.zip').read_bytes())
+          for name, key in [('seed-id.txt', 'SEED_ID'), ('seed.sha256', 'SEED_SHA256')]:
+              with (dest / name).open('xb') as out:
+                  out.write((os.environ[key] + '\n').encode('ascii'))
+          PY
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@d9c87d481d55275bb5441eef3fe0e46805f9ef70 # v3.5.0
+        with:
+          gradle-version: '8.9'
+          cache-disabled: true
+          validate-wrappers: false
+      - name: Use upstream repositories on Actions
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('settings.gradle.kts')
+          source = path.read_text()
+          if 'GITHUB_ACTIONS' not in source:
+              path.write_text(''.join(line for line in source.splitlines(True) if not line.strip().startswith('maven("https://maven.aliyun.com/repository/')))
+          PY
+      - run: gradle --no-daemon :app:checkLockedGraphs :app:assembleRelease --console=plain
+      - name: Verify and align unsigned APK
+        env:
+          VERSION: ${{ steps.ver.outputs.name }}
+          CODE: ${{ steps.ver.outputs.code }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/aapt2" dump badging app/build/outputs/apk/release/app-release-unsigned.apk > "$RUNNER_TEMP/badging"
+          grep -Fq "package: name='com.ceres.android' versionCode='$CODE' versionName='$VERSION'" "$RUNNER_TEMP/badging"
+          "$tools/zipalign" -P 16 -f 4 app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
+      - name: Verify exact bundled seed assets
+        run: |
+          set -euo pipefail
+          python3 -I - aligned.apk <<'PY'
+          import hashlib, os, sys, zipfile
+          sha = os.environ['SEED_SHA256']
+          with zipfile.ZipFile(sys.argv[1]) as apk:
+              prefix = 'assets/seeddb/'
+              names = sorted(n for n in apk.namelist() if n.startswith(prefix))
+              if names != [prefix + n for n in ('seed-id.txt', 'seed.sha256', 'seed.zip')]:
+                  raise SystemExit('Missing, duplicate or unexpected seed files')
+              for name, value in [('seed-id.txt', os.environ['SEED_ID']), ('seed.sha256', sha)]:
+                  if apk.read(prefix + name) != (value + '\n').encode('ascii'):
+                      raise SystemExit('Incorrect ' + name)
+              info = apk.getinfo(prefix + 'seed.zip')
+              if info.compress_type != zipfile.ZIP_STORED or hashlib.sha256(apk.read(info)).hexdigest() != sha:
+                  raise SystemExit('Incorrect seed bytes or compression')
+          PY
+      - name: Sign with official keystore (artifact only)
+        env:
+          ASSET: Ceres-v${{ steps.ver.outputs.name }}.apk
+          STORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n $STORE && -n $STORE_PASS && -n $KEY_ALIAS && -n $KEY_PASS ]] || { echo '::error::Official signing secrets required'; exit 1; }
+          ks=$(mktemp -d "$RUNNER_TEMP/ceres.XXXXXXXX")/signing.jks
+          trap 'rm -f -- "$ks"' EXIT
+          printf '%s' "$STORE" | base64 --decode > "$ks"
+          unset STORE
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          "$signer" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS \
+            --key-pass env:KEY_PASS --out "$ASSET" aligned.apk
+          unset STORE_PASS KEY_ALIAS KEY_PASS
+          "$signer" verify --print-certs "$ASSET" > "$RUNNER_TEMP/certs"
+          grep -Fx "Signer #1 certificate SHA-256 digest: $OFFICIAL_CERT_SHA256" "$RUNNER_TEMP/certs"
+      - name: Confirm seed and record digest in summary
+        env:
+          VERSION: ${{ steps.ver.outputs.name }}
+          CODE: ${{ steps.ver.outputs.code }}
+        run: |
+          set -euo pipefail
+          asset="Ceres-v${VERSION}.apk"
+          unzip -p "$asset" assets/seeddb/seed.zip | sha256sum | grep -Fx "$SEED_SHA256  -"
+          cmp <(printf '%s\n' "$SEED_SHA256") <(unzip -p "$asset" assets/seeddb/seed.sha256)
+          cmp <(printf '%s\n' "$SEED_ID") <(unzip -p "$asset" assets/seeddb/seed-id.txt)
+          {
+            echo "## Ceres v${VERSION} (versionCode ${CODE}) - 验证用 artifact"
+            echo "- commit: ${GITHUB_SHA}"
+            echo "- seed: ${SEED_ID} (${SEED_SHA256})"
+            echo "- APK sha256: $(sha256sum "$asset" | awk '{print $1}')"
+            echo "- 只上传 artifact，不创建 tag / release"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: Ceres-v${{ steps.ver.outputs.name }}-${{ github.run_number }}
+          path: Ceres-v${{ steps.ver.outputs.name }}.apk
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
