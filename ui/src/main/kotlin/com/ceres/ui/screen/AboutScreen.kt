@@ -151,7 +151,7 @@ fun AboutScreen(state: AppState, avatar: ImageBitmap? = null) {
                                 Spacer(Modifier.width(12.dp))
                                 Column {
                                     Text(
-                                        "Ceres Contributors",
+                                        "冰封骑士",
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -177,7 +177,7 @@ fun AboutScreen(state: AppState, avatar: ImageBitmap? = null) {
                         }
                         Spacer(Modifier.height(10.dp))
                         if (avatar == null) {
-                            InfoLine("作者", "Ceres Contributors", MaterialTheme.colorScheme.onSurface)
+                            InfoLine("作者", "冰封骑士", MaterialTheme.colorScheme.onSurface)
                             Spacer(Modifier.height(10.dp))
                         }
                         InfoLine("开源", "本项目以 AGPL-3.0 协议开源", MaterialTheme.colorScheme.onSurface)
