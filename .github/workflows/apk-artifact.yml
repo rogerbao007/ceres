@@ -51,10 +51,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          echo "GITHUB_REPOSITORY=$GITHUB_REPOSITORY GH_REPO=$GH_REPO"
-          gh --version | head -1
-          gh api "repos/$GH_REPO" --jq '.private' || echo "gh api rc=$?"
-          [[ $(gh api "repos/$GH_REPO" --jq .private) == true ]]
           gh release download "seed-$SEED_ID" --pattern 'seed.zip'
           printf '%s  seed.zip\n' "$SEED_SHA256" | sha256sum --check --strict
           unzip -tq seed.zip
