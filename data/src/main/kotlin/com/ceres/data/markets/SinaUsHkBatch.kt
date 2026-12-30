@@ -1,4 +1,5 @@
 package com.ceres.data.markets
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Quote
 import com.ceres.data.Result
@@ -207,54 +208,54 @@ object SinaUsHkBatch {
      * 说明这一列不是 PE（语义未确认，宁可不填）。`f[15]/f[16]` 才是 52 周高/低。
      */
     private fun parseHkStock(secid: String, f: List<String>): Quote {
-        val price = f[6].toDoubleOrNull() ?: 0.0
-        val prev = f[3].toDoubleOrNull() ?: 0.0
+        val price = FastDouble.parse(f[6]) ?: 0.0
+        val prev = FastDouble.parse(f[3]) ?: 0.0
         return Quote(
             secid = secid,
             code = secid.substringAfter('.'),
             name = f[1].ifBlank { f[0] },
             price = price,
             prevClose = prev,
-            open = f[2].toDoubleOrNull() ?: price,
-            high = f[4].toDoubleOrNull() ?: price,
-            low = f[5].toDoubleOrNull() ?: price,
-            volume = f[12].toDoubleOrNull() ?: 0.0,
+            open = FastDouble.parse(f[2]) ?: price,
+            high = FastDouble.parse(f[4]) ?: price,
+            low = FastDouble.parse(f[5]) ?: price,
+            volume = FastDouble.parse(f[12]) ?: 0.0,
 
             volumeUnit = com.ceres.data.VolumeUnit.SHARES,      // 股（港美不做 ÷100）
-            amount = f[11].toDoubleOrNull() ?: 0.0,      // 元
+            amount = FastDouble.parse(f[11]) ?: 0.0,      // 元
             // 52 周高/低：`rt_hk` 第 15/16 段（实测 00700 = 631.641 / 333.000）。
 
-            weekHigh52 = (f.getOrNull(15)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
-            weekLow52 = (f.getOrNull(16)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
+            weekHigh52 = (FastDouble.parse(f.getOrNull(15)) ?: 0.0).coerceAtLeast(0.0),
+            weekLow52 = (FastDouble.parse(f.getOrNull(16)) ?: 0.0).coerceAtLeast(0.0),
             // 港美这条腿的量额单位是"股/原币"，但停牌判定只关心"是否为 0"，所以同一套口径可用
             suspended = com.ceres.data.Tradeless.of(
-                price, f[12].toDoubleOrNull() ?: 0.0, f[11].toDoubleOrNull() ?: 0.0,
+                price, FastDouble.parse(f[12]) ?: 0.0, FastDouble.parse(f[11]) ?: 0.0,
             ),
         )
     }
 
     private fun parseHkIndex(secid: String, f: List<String>): Quote {
-        val price = f[6].toDoubleOrNull() ?: 0.0
+        val price = FastDouble.parse(f[6]) ?: 0.0
         return Quote(
             secid = secid,
             code = f[0],
             name = f[1].ifBlank { f[0] },
             price = price,
-            prevClose = f[3].toDoubleOrNull() ?: 0.0,
-            open = f[2].toDoubleOrNull() ?: price,
-            high = f[4].toDoubleOrNull() ?: price,
-            low = f[5].toDoubleOrNull() ?: price,
-            volume = f[11].toDoubleOrNull() ?: 0.0,
+            prevClose = FastDouble.parse(f[3]) ?: 0.0,
+            open = FastDouble.parse(f[2]) ?: price,
+            high = FastDouble.parse(f[4]) ?: price,
+            low = FastDouble.parse(f[5]) ?: price,
+            volume = FastDouble.parse(f[11]) ?: 0.0,
 
             volumeUnit = com.ceres.data.VolumeUnit.SHARES,
-            amount = f[12].toDoubleOrNull() ?: 0.0,
+            amount = FastDouble.parse(f[12]) ?: 0.0,
             // 52 周高/低：**港股指数行**是第 15/16 段，不是 8/9（R4 D-11）。
             // 2026-12-20 实测 `rt_hkHSI`（22 段）：
 
             //   f[15]=28056.100、f[16]=21714.370 —— 后两个才是区间。
             // 美股 `gb_` 行才是 8/9（见 parseUsStock 的注释，实测 AAPL 360.83/242.35），两套不能混用。
-            weekHigh52 = (f.getOrNull(15)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
-            weekLow52 = (f.getOrNull(16)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
+            weekHigh52 = (FastDouble.parse(f.getOrNull(15)) ?: 0.0).coerceAtLeast(0.0),
+            weekLow52 = (FastDouble.parse(f.getOrNull(16)) ?: 0.0).coerceAtLeast(0.0),
             suspended = price <= 0.0,
         )
     }
@@ -264,8 +265,8 @@ object SinaUsHkBatch {
      * 用 `price / (1 + pct/100)` 也能算，但 pct 只有 2 位小数，误差更大。
      */
     private fun parseUsStock(secid: String, f: List<String>): Quote {
-        val price = f[1].toDoubleOrNull() ?: 0.0
-        val change = f[4].toDoubleOrNull() ?: 0.0
+        val price = FastDouble.parse(f[1]) ?: 0.0
+        val change = FastDouble.parse(f[4]) ?: 0.0
         val prev = if (price - change > 0.0) price - change else 0.0
         return Quote(
             secid = secid,
@@ -273,15 +274,15 @@ object SinaUsHkBatch {
             name = f[0],
             price = price,
             prevClose = prev,
-            open = f[5].toDoubleOrNull() ?: price,
-            high = f[6].toDoubleOrNull() ?: price,
-            low = f[7].toDoubleOrNull() ?: price,
-            volume = f[10].toDoubleOrNull() ?: 0.0,
+            open = FastDouble.parse(f[5]) ?: price,
+            high = FastDouble.parse(f[6]) ?: price,
+            low = FastDouble.parse(f[7]) ?: price,
+            volume = FastDouble.parse(f[10]) ?: 0.0,
 
             volumeUnit = com.ceres.data.VolumeUnit.SHARES,      // 股
             amount = 0.0,                                 // 美股不给成交额（只有量×均价可估，不伪造）
-            pe = f[14].toDoubleOrNull() ?: 0.0,
-            marketCap = f[12].toDoubleOrNull() ?: 0.0,   // 美元
+            pe = FastDouble.parse(f[14]) ?: 0.0,
+            marketCap = FastDouble.parse(f[12]) ?: 0.0,   // 美元
             suspended = price <= 0.0,
         )
     }

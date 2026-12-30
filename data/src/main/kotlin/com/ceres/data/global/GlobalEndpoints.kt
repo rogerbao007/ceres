@@ -1,4 +1,5 @@
 package com.ceres.data.global
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Bar
 import com.ceres.data.Json
@@ -837,5 +838,5 @@ internal object Gs {
         }
     }
 
-    fun String.d(): Double = trim().toDoubleOrNull() ?: 0.0
+    fun String.d(): Double = FastDouble.parse(trim()) ?: 0.0
 }

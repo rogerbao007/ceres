@@ -90,13 +90,11 @@ private const val STILL_BOTTOM = 0.10f
 private const val SCROLL_TOP = 0.48f
 private const val SCROLL_BOTTOM = 0.78f
 
-/** 压暗层颜色（跟随主题底色）+ 强度。`scroll` 0=静止 1=滚动中。 */
-@Composable
-fun dockVeil(scroll: Float): Brush {
-    val bg = MaterialTheme.colorScheme.background
-    // 浅色底与白 fill 只差 19/255，同样的 alpha 压不出同样的比值（实测浅色幽灵 1.78 vs 深色 1.37），
-    // 所以浅色档整体 +0.04。
-    val boost = if (bg.luminanceIsDark()) 0f else 0.04f
+/**
+ * 压暗层画刷的**纯函数**形式（A-08）：`scroll` 0=静止 1=滚动中；`bg`/`boost` 由调用方给
+ * （绘制期不再回头读 composition 局部）。`dockVeil` 保留为组合期便捷入口（外部/样张仍可用）。
+ */
+internal fun dockVeilBrush(bg: Color, boost: Float, scroll: Float): Brush {
     val top = (STILL_TOP + (SCROLL_TOP - STILL_TOP) * scroll + boost).coerceAtMost(1f)
     val bottom = (STILL_BOTTOM + (SCROLL_BOTTOM - STILL_BOTTOM) * scroll + boost).coerceAtMost(1f)
     return Brush.verticalGradient(
@@ -105,6 +103,17 @@ fun dockVeil(scroll: Float): Brush {
         1f to bg.copy(alpha = bottom),
     )
 }
+
+/** 压暗层颜色（跟随主题底色）+ 强度。`scroll` 0=静止 1=滚动中。 */
+@Composable
+fun dockVeil(scroll: Float): Brush {
+    val bg = MaterialTheme.colorScheme.background
+    // 浅色底与白 fill 只差 19/255，同样的 alpha 压不出同样的比值（实测浅色幽灵 1.78 vs 深色 1.37），
+    // 所以浅色档整体 +0.04。
+    return dockVeilBrush(bg, dockVeilBoost(bg), scroll)
+}
+
+private fun dockVeilBoost(bg: Color): Float = if (bg.luminanceIsDark()) 0f else 0.04f
 
 /**
  * 给悬浮 dock 的药丸加玻璃底：预烤位图（命中）+ 竖向压暗（实时）。
@@ -123,13 +132,17 @@ fun Modifier.dockPlate(
     val scrolling = ScrollFreeze.frozen || ScrollFreeze.forceFrozen
     // 探针（`dock-scroll-*`）下直接给目标值：离屏渲染只有一帧，`animateFloatAsState` 停在初值 0，
     // 会让"滚动态"看起来和静止态一模一样 —— 之前踩过一次。
-    val animated by animateFloatAsState(
+    // A-08：**不在组合期解包**这个动画 State。改前 `val animated by animateFloatAsState(...)` 在
+    // 组合期读值 → 滚动起停的 280ms 里每帧重组 dockPlate 调用方（Dock 整条 Bar 跟着重组）。
+    // 现在组合期只读 `scrolling` 布尔（起止各变一次），压暗强度在 drawBehind 里读 `animatedState.value`
+    // —— 绘制期读快照状态只失效绘制，不触发重组。
+    val animatedState = animateFloatAsState(
         targetValue = if (scrolling) 1f else 0f,
         animationSpec = tween(VEIL_MS, easing = FastOutSlowInEasing),
         label = "dock-veil",
     )
-    val scroll = if (ScrollFreeze.forceFrozen) 1f else animated
-    val veil = dockVeil(scroll)
+    val bg = MaterialTheme.colorScheme.background
+    val boost = dockVeilBoost(bg)
     val r = cornerRadius
     if (plate == null) {
         // R10R-05：这里原来是 `println("DOCKPLATE: fallback …")` —— 生产代码不许留调试输出
@@ -161,7 +174,9 @@ fun Modifier.dockPlate(
         // 压暗层必须画在位图**上面**（1.9.11 实测结论）：压在下面时 plate 的 alpha 会吃掉它的话语权
         // （烘焙期 alpha 0.93 时 veil 只剩 7%，0.80→0.99 对幽灵像素毫无影响）。
         clipPath(dockRoundPath(size, r.toPx())) {
-            drawRect(brush = veil, topLeft = Offset.Zero, size = size)
+            // 探针（dock-scroll-*）的 forceFrozen 直接给 1f；否则读动画 State（绘制期读，不重组）。
+            val scroll = if (ScrollFreeze.forceFrozen) 1f else animatedState.value
+            drawRect(brush = dockVeilBrush(bg, boost, scroll), topLeft = Offset.Zero, size = size)
         }
     }
 }

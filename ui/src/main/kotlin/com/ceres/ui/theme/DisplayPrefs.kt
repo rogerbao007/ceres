@@ -6,6 +6,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
+import com.ceres.data.units.FastDouble
 
 /**
  * 显示偏好（设置页读写）。放在 ui/ 而不是 Android 侧，是因为桌面预览器要复用同一份 UI：
@@ -593,7 +594,7 @@ object DisplayPrefs {
             when (spec.kind) {
                 PrefKind.BOOL -> s.putBool(spec.key, get() == "true")
                 PrefKind.INT -> get().toIntOrNull()?.let { s.putInt(spec.key, it) }
-                PrefKind.FLOAT -> get().toFloatOrNull()?.let { s.putFloat(spec.key, it) }
+                PrefKind.FLOAT -> FastDouble.parseFloat(get())?.let { s.putFloat(spec.key, it) }
                 PrefKind.STRING, PrefKind.ENUM -> when {
                     !secret -> s.putString(spec.key, get())
 
@@ -668,7 +669,7 @@ object DisplayPrefs {
 
     private fun bFloat(key: String, get: () -> Float, set: (Float) -> Unit): Binding =
         bind(key, PrefKind.FLOAT, { get().toString() }) { v ->
-            val n = v.trim().toFloatOrNull()
+            val n = FastDouble.parseFloat(v.trim())
             if (n == null) {
                 false
             } else {

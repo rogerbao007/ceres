@@ -1,4 +1,5 @@
 package com.ceres.data.hithink
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.CacheCodec
 
@@ -41,9 +42,9 @@ internal object HithinkCodecs {
                 out[secid] = HithinkClient.Valuation(
                     ticker = secid.substringAfter('.', secid),
                     name = f[3].ifEmpty { null },
-                    peTtm = f[1].toDoubleOrNull(),
+                    peTtm = FastDouble.parse(f[1]),
                     peMrq = null,
-                    pbMrq = f[2].toDoubleOrNull(),
+                    pbMrq = FastDouble.parse(f[2]),
                     psTtm = null,
                     pcfTtm = null,
                 )

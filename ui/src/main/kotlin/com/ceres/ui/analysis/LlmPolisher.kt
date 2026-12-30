@@ -1,6 +1,7 @@
 package com.ceres.ui.analysis
 
 import com.ceres.data.Json
+import com.ceres.data.units.FastDouble
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -375,7 +376,7 @@ object LlmPolisher {
     /** 数值归一化：去掉千分位，0.00 → 0，3.50 → 3.5。 */
     private fun numericValues(text: String): Set<String> =
         Regex("""\d[\d,]*(?:\.\d+)?""").findAll(text).mapNotNull { m ->
-            val v = m.value.replace(",", "").trimEnd('.').toDoubleOrNull() ?: return@mapNotNull null
+            val v = FastDouble.parse(m.value.replace(",", "").trimEnd('.')) ?: return@mapNotNull null
             if (v == v.toLong().toDouble()) v.toLong().toString() else v.toString()
         }.toSet()
 

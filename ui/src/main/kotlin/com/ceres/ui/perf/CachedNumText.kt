@@ -32,8 +32,19 @@ object NumText {
         misses.set(0)
     }
 
-    fun key(text: String, style: TextStyle, maxWidthPx: Int, styleId: String, alignEnd: Boolean): String =
-        "$styleId|$maxWidthPx|${if (alignEnd) "e" else "s"}|$text"
+    /**
+     * 缓存键。`widthPx` = 定宽槽（minWidth=maxWidth）；`maxWidthPx` = wrap-content 的上界（intrinsic 模式，
+     * minWidth=0、maxWidth=maxWidthPx，布局宽度 = 墨迹宽度，超长按 maxWidthPx 截断）；两者都 null = 无界墨迹宽。
+     * 三种模式必须分开键，否则定宽/上界两套布局会互相串。
+     */
+    fun key(
+        text: String,
+        style: TextStyle,
+        widthPx: Int?,
+        maxWidthPx: Int?,
+        styleId: String,
+        alignEnd: Boolean,
+    ): String = "$styleId|${widthPx ?: -1}|${maxWidthPx ?: -1}|${if (alignEnd) "e" else "s"}|$text"
 
     internal fun onHit() = hits.incrementAndGet()
     internal fun onMiss() = misses.incrementAndGet()
@@ -52,6 +63,43 @@ private val layoutCache = object : LinkedHashMap<String, TextLayoutResult>(256, 
 }
 
 /**
+ * 清空进程级段落缓存（A-03）：`MainActivity.onTrimMemory(>= TRIM_MEMORY_RUNNING_LOW)` 与数据层水位
+ * 下调时调用。缓存本身有 512 条上限（实测上界见 `preview/build/numtext-wrap/`），这里是兜底释放。
+ */
+fun clearLayoutCache() {
+    synchronized(layoutCache) { layoutCache.clear() }
+}
+
+/** 当前缓存条数（探针/水位观测用）。 */
+fun layoutCacheSize(): Int = synchronized(layoutCache) { layoutCache.size }
+
+/**
+ * 清空并返回被清掉的条数（B13 `CalcBudget.clear()` 用；[clearLayoutCache] 保持既有 Unit 签名）。
+ */
+fun clearLayoutCacheCount(): Int = synchronized(layoutCache) {
+    val n = layoutCache.size
+    layoutCache.clear()
+    n
+}
+
+/**
+ * 从最久未用的一端裁到不超过 [maxEntries] 条，返回被裁掉的条数（B13 `CalcBudget.trimTo()` 用）。
+ *
+ * accessOrder = true 的 `LinkedHashMap` 迭代顺序即「最久未用 → 最近用过」，所以从头删就是 LRU 淘汰。
+ */
+fun trimLayoutCacheTo(maxEntries: Int): Int = synchronized(layoutCache) {
+    val target = maxEntries.coerceAtLeast(0)
+    var removed = 0
+    val it = layoutCache.entries.iterator()
+    while (layoutCache.size > target && it.hasNext()) {
+        it.next()
+        it.remove()
+        removed++
+    }
+    removed
+}
+
+/**
  * 只做「测量 + 缓存」，不画。给 [com.ceres.ui.component.NumText] 的定宽列用：
  *
  * 与 [CachedNumText] 同一份缓存、同一套对齐规则，区别只是把绘制留给调用方
@@ -65,10 +113,17 @@ fun rememberNumLayout(
     /** null = 按墨迹宽度测量（wrap-content 槽用，模拟 `Text` 不给宽时的固有尺寸）。 */
     widthPx: Int?,
     alignEnd: Boolean,
+    /**
+     * 仅在 `widthPx == null` 时生效：wrap-content 的**上界**（px）。给值时走 intrinsic 模式
+     * `Constraints(minWidth = 0, maxWidth = maxWidthPx)` —— 布局宽度 = 墨迹宽（≤ maxWidthPx），
+     * 超长按 maxWidthPx 省略；**绝不能用 `minWidth = maxWidth`**（那会把 wrap 槽撑成整列宽，
+     * 底闪 pill 变宽，实测自选/板块页 5.6% / 6.1% 像素差）。null = 无界墨迹宽。
+     */
+    maxWidthPx: Int? = null,
 ): TextLayoutResult {
     val measurer: TextMeasurer = rememberTextMeasurer(cacheSize = 64)
-    return remember(text, styleId, widthPx, alignEnd) {
-        val k = NumText.key(text, style, widthPx ?: -1, styleId, alignEnd)
+    return remember(text, styleId, widthPx, maxWidthPx, alignEnd) {
+        val k = NumText.key(text, style, widthPx, maxWidthPx, styleId, alignEnd)
         val cached = synchronized(layoutCache) { layoutCache[k] }
         if (cached != null) {
             NumText.onHit()
@@ -82,8 +137,11 @@ fun rememberNumLayout(
                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 softWrap = false,
                 maxLines = 1,
-                constraints = if (widthPx == null) Constraints(maxWidth = Constraints.Infinity)
-                else Constraints(minWidth = widthPx, maxWidth = widthPx),
+                constraints = when {
+                    widthPx != null -> Constraints(minWidth = widthPx, maxWidth = widthPx)
+                    maxWidthPx != null -> Constraints(minWidth = 0, maxWidth = maxWidthPx)
+                    else -> Constraints(maxWidth = Constraints.Infinity)
+                },
             ).also { r -> synchronized(layoutCache) { layoutCache[k] = r } }
         }
     }
@@ -111,7 +169,7 @@ fun CachedNumText(
     val density = androidx.compose.ui.platform.LocalDensity.current
     val widthPx = with(density) { width.roundToPx() }.coerceAtLeast(1)
     val layout = remember(text, styleId, widthPx, alignEnd) {
-        val k = NumText.key(text, style, widthPx, styleId, alignEnd)
+        val k = NumText.key(text, style, widthPx, null, styleId, alignEnd)
         val cached = synchronized(layoutCache) { layoutCache[k] }
         if (cached != null) {
             NumText.onHit()

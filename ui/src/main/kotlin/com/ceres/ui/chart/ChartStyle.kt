@@ -2,22 +2,26 @@ package com.ceres.ui.chart
 
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.log10
@@ -133,34 +137,122 @@ internal fun pctText(pct: Double): String {
     return if (pct >= 0) "+$body%" else "-$body%"
 }
 
+/**
+ * A-09：绘制期文本布局缓存。
+ *
+ * 问题：每次 draw（每帧、每根刻度、每个九转数字、每个十字气泡）都 `tm.measure(AnnotatedString(
+ * text), style.copy(color = color))` —— 新建 AnnotatedString + 新建 TextStyle + 查 `TextMeasurer`
+ * 的 8 条 LRU（一屏 60 根 K 线 + 刻度 + 九转 + 图例，单帧唯一 layout 数远超 8）→ 未命中就重建
+ * Paragraph，全屏重算；即使命中，字符串/样式对象的分配仍每帧发生。
+ *
+ * 方案：按「测量器实例」持有两级 HashMap：`TextStyle → (文本 → TextLayoutResult)`。
+ *  - `tinted(base, color)` 把 `style.copy(color=…)` 也缓存（粉笔色只随主题/桩变化，是个有界集合）；
+ *  - 命中时零分配（HashMap 查 key 用文本的 equals/hashCode，不建对象）；未命中才调 measurer
+ *    （保留 measurer 自身的 LRU 容错），并记一次 `measureMisses` 供探针断言；
+ *  - 键上限（样式 ≤ 24 种、每种 ≤ 96 条）超了**整表清空**（与 `CachedNumText` 同策略，天然防泄漏，
+ *    不维护 LRU 顺序）；同一 `TextMeasurer` 在组合里 `remember(tm)` 持有，离开页面即随 GC 回收。
+ *  - 带 span 的 AnnotatedString 不进缓存（原样走 measurer），只缓存纯文本 —— 本文件所有
+ *    `AnnotatedString("…")` 均是纯文本。
+ *
+ * 正确性边界：布局只取决于（文本、样式、measurer 的字体解析器/密度）；这些变了 measurer 就是新实例
+ * （`rememberTextMeasurer`）。主题切换改颜色 → `tinted` 给新颜色键，不会串旧色。
+ */
+internal class ChartTextCache(val measurer: TextMeasurer) {
+    private val byStyle = HashMap<TextStyle, HashMap<String, TextLayoutResult>>()
+    private val tints = HashMap<TextStyle, HashMap<Color, TextStyle>>()
+
+    /** `style.copy(color = color)` 的缓存版（同一 (style,color) 永远返回同一引用）。 */
+    fun tinted(base: TextStyle, color: Color): TextStyle {
+        val m = tints.getOrPut(base) { HashMap(4) }
+        return m.getOrPut(color) {
+            ChartDrawMeasureProbe.styleCopies.incrementAndGet()
+            base.copy(color = color)
+        }
+    }
+
+    fun measure(text: String, style: TextStyle): TextLayoutResult {
+        val m = byStyle[style]
+        val hit = m?.get(text)
+        if (hit != null) {
+            ChartDrawMeasureProbe.measureHits.incrementAndGet()
+            return hit
+        }
+        ChartDrawMeasureProbe.measureMisses.incrementAndGet()
+        if (byStyle.size > MAX_STYLES) {
+            byStyle.clear()
+            ChartDrawMeasureProbe.cacheClears.incrementAndGet()
+        }
+        val bucket = byStyle.getOrPut(style) { HashMap() }
+        if (bucket.size > MAX_PER_STYLE) {
+            bucket.clear()
+            ChartDrawMeasureProbe.cacheClears.incrementAndGet()
+        }
+        val layout = measurer.measure(AnnotatedString(text), style)
+        bucket[text] = layout
+        return layout
+    }
+
+    /** 带 span 的文本不进缓存（原样转发）；纯文本走 [measure]。 */
+    fun measure(text: AnnotatedString, style: TextStyle): TextLayoutResult =
+        if (text.spanStyles.isEmpty() && text.paragraphStyles.isEmpty()) measure(text.text, style)
+        else measurer.measure(text, style)
+
+    private companion object {
+        const val MAX_STYLES = 24
+        const val MAX_PER_STYLE = 96
+    }
+}
+
+/**
+ * A-09 计数探针：绘制期文本测量的命中/未命中/样式副本分配。
+ * 判据（ChartDrawMeasureProbe）：同一张 K 线图渲染两帧（第二帧不换数据、不拖十字）→
+ * 第二帧 `measureMisses == 0`（静态帧不再新建任何 layout），`measureHits > 0`；
+ * 拖动十字（换 index）→ 只有新文本未命中；`styleCopies` 在第二帧 == 0。
+ */
+object ChartDrawMeasureProbe {
+    val measureMisses = java.util.concurrent.atomic.AtomicInteger()
+    val measureHits = java.util.concurrent.atomic.AtomicInteger()
+    val styleCopies = java.util.concurrent.atomic.AtomicInteger()
+    val cacheClears = java.util.concurrent.atomic.AtomicInteger()
+    fun reset() {
+        measureMisses.set(0); measureHits.set(0); styleCopies.set(0); cacheClears.set(0)
+    }
+    fun snapshot(): Map<String, Int> = linkedMapOf(
+        "measureMisses" to measureMisses.get(),
+        "measureHits" to measureHits.get(),
+        "styleCopies" to styleCopies.get(),
+        "cacheClears" to cacheClears.get(),
+    )
+}
+
 /** 右对齐画在 x 处的标签；[x] 是标签的右边界。 */
 internal fun DrawScope.drawLabelRight(
-    tm: TextMeasurer,
+    texts: ChartTextCache,
     text: String,
     color: Color,
     x: Float,
     centerY: Float,
     style: TextStyle = AxisStyle,
 ) {
-    val layout = tm.measure(AnnotatedString(text), style.copy(color = color))
+    val layout = texts.measure(text, texts.tinted(style, color))
     drawText(layout, topLeft = Offset(x - layout.size.width, centerY - layout.size.height / 2f))
 }
 
 /** 左对齐画在 x 处的标签。 */
 internal fun DrawScope.drawLabelLeft(
-    tm: TextMeasurer,
+    texts: ChartTextCache,
     text: String,
     color: Color,
     x: Float,
     centerY: Float,
     style: TextStyle = AxisStyle,
 ) {
-    val layout = tm.measure(AnnotatedString(text), style.copy(color = color))
+    val layout = texts.measure(text, texts.tinted(style, color))
     drawText(layout, topLeft = Offset(x, centerY - layout.size.height / 2f))
 }
 
-internal fun DrawScope.labelWidth(tm: TextMeasurer, text: String, style: TextStyle = AxisStyle): Float =
-    tm.measure(AnnotatedString(text), style).size.width.toFloat()
+internal fun DrawScope.labelWidth(texts: ChartTextCache, text: String, style: TextStyle = AxisStyle): Float =
+    texts.measure(text, style).size.width.toFloat()
 
 /** 标签纵向夹紧：首末刻度贴着边时不能被裁掉一半。 */
 internal fun clampLabelY(centerY: Float, labelH: Float, top: Float, bottom: Float): Float {
@@ -449,6 +541,44 @@ internal fun valueRange(values: List<Double?>, targetTicks: Int = 2, pad: Double
 }
 
 /**
+ * 长按等待：超时返回按下点（或其最新位置），抬手 / 被消费 / 另一指按下 / **移出 slop** 返回 null。
+ *
+ * 为什么不用 foundation 的 `awaitLongPressOrCancellation`：Compose 1.7.3 的实现只认抬手、被消费、
+ * 出界、超时，**手指移动不会取消长按**（查其字节码，协程内没有 touchSlop 比较）。于是只要
+ * `onCrosshair != null`（十字光标默认开启），一次快速横向拖动会被它吞到抬手才返回 null，落进
+ * 下面「抬手=取消」分支直接 return —— 平移/缩放永远不触发。这里补上「移出 slop 即取消」，
+ * 让调用方回到 ③ 的平移循环；长按成立之后再移动仍走十字分支（行为不变）。
+ */
+private suspend fun AwaitPointerEventScope.awaitLongPressOrCancelOnMove(
+    down: PointerInputChange,
+    touchSlop: Float,
+): PointerInputChange? {
+    var latest = down
+    var canceled = false
+    withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+        while (true) {
+            val ev = awaitPointerEvent()
+            if (ev.changes.any { it.id != down.id && it.changedToDown() }) {
+                canceled = true
+                return@withTimeoutOrNull Unit
+            }
+            val ch = ev.changes.firstOrNull { it.id == down.id }
+            if (ch == null || !ch.pressed || ch.isConsumed) {
+                canceled = true
+                return@withTimeoutOrNull Unit
+            }
+            if ((ch.position - down.position).getDistance() > touchSlop) {
+                canceled = true
+                return@withTimeoutOrNull Unit
+            }
+            latest = ch
+        }
+        @Suppress("UNREACHABLE_CODE") Unit
+    }
+    return if (canceled) null else latest
+}
+
+/**
  * 图表手势：单指横向拖动 = 平移，双指捏合 = 缩放，双击 = 复位。
  *
  * 为什么自己写而不用 detectTransformGestures：那个函数在判定为「拖动」后会把事件全吃掉，
@@ -504,7 +634,7 @@ internal suspend fun PointerInputScope.chartGestures(
 
         // ① 长按优先：它是「手指几乎不动」的分支，必须先于平移/缩放抢到事件
         if (onCrosshair != null || onLongPressAt != null) {
-            val lp = awaitLongPressOrCancellation(down.id)
+            val lp = awaitLongPressOrCancelOnMove(down, viewConfiguration.touchSlop)
             if (lp != null && onLongPressAt != null) {
                 // 画线落点：抬手才定稿（按住时手指常会微动，先落点会画错位）
                 lp.consume()
@@ -607,4 +737,39 @@ internal fun gridStepBars(visibleBars: Int, plotWidthPx: Float, density: Float):
         if (v >= barsPerCell) break
     }
     return step.coerceAtLeast(1)
+}
+
+
+/**
+ * A-05 探针计数（只读；不参与绘制）。钉「交互态按身份键记住、pointerInput 不随数据刷新重启」。
+ *
+ * - `klineStateCreates` / `intradayStateCreates`：窗口/十字状态 remember(identityKey…) 的初始化次数
+ *   （同身份换数据实例应 Δ0；换身份应 Δ≥1）；
+ * - `klinePointerStarts` / `intradayPointerStarts`：pointerInput 协程启动次数
+ *   （旧写法 pointerInput(bars)/pointerInput(pts) 每 2s 重启；改后只在换身份时启动）；
+ * - `crosshairEvents` 与 `lastCrosshairIndex`：长按十字回调进入次数与最近一次命中的点下标
+ *   （用来验证「长按 + 新数据 + 窗口缩短」后下标仍落在新的合法区间内）。
+ */
+object ChartStateKeyProbe {
+    val klineStateCreates = java.util.concurrent.atomic.AtomicInteger()
+    val klinePointerStarts = java.util.concurrent.atomic.AtomicInteger()
+    val intradayStateCreates = java.util.concurrent.atomic.AtomicInteger()
+    val intradayPointerStarts = java.util.concurrent.atomic.AtomicInteger()
+    val crosshairEvents = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile
+    var lastCrosshairIndex: Int = Int.MIN_VALUE
+
+    fun reset() {
+        klineStateCreates.set(0); klinePointerStarts.set(0)
+        intradayStateCreates.set(0); intradayPointerStarts.set(0)
+        crosshairEvents.set(0); lastCrosshairIndex = Int.MIN_VALUE
+    }
+
+    fun snapshot(): Map<String, Int> = linkedMapOf(
+        "klineStateCreates" to klineStateCreates.get(),
+        "klinePointerStarts" to klinePointerStarts.get(),
+        "intradayStateCreates" to intradayStateCreates.get(),
+        "intradayPointerStarts" to intradayPointerStarts.get(),
+        "crosshairEvents" to crosshairEvents.get(),
+    )
 }

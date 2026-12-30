@@ -1426,6 +1426,9 @@ interface MarketRepository {
 
     fun cachedTrends(secid: String, days: Int = 1): List<TrendPoint> = emptyList()
 
+    /** A-13a：仅查分时内存缓存，不读盘、不解码；未命中返回空表（组合期/主线程可同步调）。 */
+    fun cachedTrendsMemory(secid: String, days: Int = 1): List<TrendPoint> = emptyList()
+
     fun cachedBars(secid: String, klt: Int = 101): List<Bar> = emptyList()
 
     /** 上次落盘的转债全表。 */
@@ -1507,6 +1510,18 @@ interface MarketRepository {
         predicate: (secid: String, row: com.ceres.data.localdb.DerivedMatrix.Row) -> Boolean,
     ): Result<com.ceres.data.localdb.DerivedMatrix.ScanResult> =
         Result.Err("derivedScan() not supported")
+
+    /**
+     * B7：按 secid 批量读取派生矩阵行（只返回这一批码，缺失的码不出现）。
+     *
+     * 与 [derivedScan] 的区别：不扫全表、不跑谓词，走常驻矩阵行表的 O(请求码数) 查找；
+     * 量化面板与打分都改走这里，同页只读一次并复用。默认 `Err`（没有本地库的仓库不能伪造空 `Ok`）。
+     */
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun derivedRows(
+        secids: List<String>,
+    ): Result<com.ceres.data.localdb.DerivedMatrix.RowsResult> =
+        Result.Err("derivedRows() not supported")
 
     /**
      * 派生矩阵的**就绪度**（量化页要能说清"为什么这一档不可判"）。

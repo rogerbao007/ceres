@@ -65,6 +65,7 @@ import com.ceres.data.MarketMode
 import com.ceres.data.MarketRepository
 import com.ceres.data.Quote
 import com.ceres.data.Result
+import com.ceres.data.units.FastDouble
 import com.ceres.ui.AppState
 import com.ceres.ui.component.NumText
 import com.ceres.ui.component.OsCard
@@ -1042,7 +1043,7 @@ private fun NumField(
         value = shown,
         onValueChange = { raw ->
             buf = raw.filter { it.isDigit() || it == '.' || it == '-' }.take(8)
-            onChange(buf.toFloatOrNull())
+            onChange(FastDouble.parseFloat(buf))
         },
         singleLine = true,
         textStyle = TextStyle(

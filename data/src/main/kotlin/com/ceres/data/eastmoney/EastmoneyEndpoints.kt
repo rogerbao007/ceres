@@ -1,4 +1,5 @@
 package com.ceres.data.eastmoney
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.units.Units
 
@@ -343,9 +344,9 @@ internal object Em {
             out.add(
                 TrendPoint(
                     time = time,
-                    price = p[2].toDoubleOrNull() ?: 0.0,   // close/最新价
-                    avg = p[7].toDoubleOrNull() ?: 0.0,     // 均价线
-                    volume = p[5].toDoubleOrNull() ?: 0.0   // 手
+                    price = FastDouble.parse(p[2]) ?: 0.0,   // close/最新价
+                    avg = FastDouble.parse(p[7]) ?: 0.0,     // 均价线
+                    volume = FastDouble.parse(p[5]) ?: 0.0   // 手
                 )
             )
         }
@@ -363,12 +364,12 @@ internal object Em {
             out.add(
                 Bar(
                     date = p[0],
-                    open = p[1].toDoubleOrNull() ?: 0.0,
-                    close = p[2].toDoubleOrNull() ?: 0.0,
-                    high = p[3].toDoubleOrNull() ?: 0.0,
-                    low = p[4].toDoubleOrNull() ?: 0.0,
-                    volume = p[5].toDoubleOrNull() ?: 0.0,
-                    amount = if (p.size > 6) p[6].toDoubleOrNull() ?: 0.0 else 0.0,
+                    open = FastDouble.parse(p[1]) ?: 0.0,
+                    close = FastDouble.parse(p[2]) ?: 0.0,
+                    high = FastDouble.parse(p[3]) ?: 0.0,
+                    low = FastDouble.parse(p[4]) ?: 0.0,
+                    volume = FastDouble.parse(p[5]) ?: 0.0,
+                    amount = if (p.size > 6) FastDouble.parse(p[6]) ?: 0.0 else 0.0,
                     volumeUnit = com.ceres.data.VolumeUnit.HANDS, // B11：A 股/转债/期货这条腿本来就是手
                 )
             )
@@ -400,7 +401,7 @@ internal object Em {
         val last = rows.lastOrNull()?.asStringOrNull() ?: return null
         val c = last.split(',')
         if (c.size < 6) return null
-        fun at(i: Int): Double = c.getOrNull(i)?.trim()?.toDoubleOrNull() ?: Double.NaN
+        fun at(i: Int): Double = FastDouble.parse(c.getOrNull(i)?.trim()) ?: Double.NaN
         val main = at(1)
         val small = at(2)
         val med = at(3)

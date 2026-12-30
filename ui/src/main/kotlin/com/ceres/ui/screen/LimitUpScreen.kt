@@ -65,6 +65,7 @@ fun LimitUpScreen(
     /** 预览用：`dragon` 直接定格到龙虎榜那一个 tab（两个 tab 的行形态不同，要各有一张样张）。 */
     initialTab: String? = null,
 ) {
+    LimitUpDerivedProbe.recompositions.incrementAndGet()
     val cs = MaterialTheme.colorScheme
     val pal = Pal.current
     var tab by remember { mutableStateOf(if (initialTab == "dragon") LimitTab.DRAGON else LimitTab.LADDER) }
@@ -179,6 +180,29 @@ fun LimitUpScreen(
             return@Column
         }
 
+        // A-11：下面两处派生原来写在 LazyColumn 的 DSL 里 —— DSL 每次重组整段重跑，于是每次
+        // （3s 刷新 / 切日期 / 开关展开 / 任何父级状态变化）都重新 `groupBy + toSortedMap(reverseOrder())`
+        // 与 `groupBy + sortedBy`。提到组合体里按输入 remember：同一份数据（引用不变）只算一次，
+        // 产出结构的引用相等（`===`），供 LimitUpDerivedProbe 断言；DSL 里只消费结果。
+        val ladderView = remember(ladder, pickDate) {
+            ladder?.let {
+                val day = pickDate.ifEmpty { it.dates.firstOrNull().orEmpty() }
+                LimitLadderView(
+                    day = day,
+                    dates = it.dates,
+                    rows = it.rows.filter { r -> r.date == day },
+                )
+            }
+        }
+        val ladderGroups = remember(ladderView) {
+            LimitUpDerivedProbe.ladderGroupBuilds.incrementAndGet()
+            ladderView?.rows?.groupBy { it.boardNum }?.toSortedMap(reverseOrder()).orEmpty()
+        }
+        val dragonGrouped = remember(dragon) {
+            LimitUpDerivedProbe.dragonGroupBuilds.incrementAndGet()
+            dragon?.rows?.groupBy { it.secid }?.values?.map { rows -> rows.sortedBy { it.rangeDays ?: 1 } }.orEmpty()
+        }
+
         LazyColumn(
             Modifier.weight(1f),
             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 40.dp),
@@ -192,11 +216,14 @@ fun LimitUpScreen(
                     // 家数卡必须放在"选定日期"之后：`window.board_caps` 是**30 日窗口的合计**，
                     // 不是当日（实测 2026-11-27 当日 22/3/3/0/1/0，而 caps 给的是 4/4/3/2/2/1，
                     // 两者对不上 —— 直接印 caps 会让人读成"今天 3 板的只有 4 只"）。
-                    val shownDay = pickDate.ifEmpty { data.dates.firstOrNull().orEmpty() }
                     // 「窗口外」与「那天真的空」是两件事（UI 审计 UI-B-046）：天梯一次只回 30 日窗口，
 
+                    val view = ladderView!!
+                    val shownDay = view.day
+                    // 保留逐字判定（UiPureSuite 守护 B-046 的源码守卫就查这一行），语义与
+                    // LimitLadderView.day 同一来源（data.dates.firstOrNull() 或 pickDate）。
                     val dayInWindow = shownDay in data.dates
-                    val shownRows = data.rows.filter { it.date == shownDay }
+                    val shownRows = view.rows
                     item {
                         LadderCaps(shownRows, shownDay)
                         // 数据层在 `note` 里写明的口径必须上屏（"样张数据（演示用，非实时）"这类）：
@@ -222,8 +249,8 @@ fun LimitUpScreen(
                             modifier = Modifier.horizontalScroll(rememberScrollState())
                                 .padding(start = 16.dp, end = 24.dp, top = 6.dp, bottom = 6.dp),
                         ) {
-                            data.dates.forEach { d ->
-                                val on = (if (pickDate.isEmpty()) data.dates.first() else pickDate) == d
+                            view.dates.forEach { d ->
+                                val on = (if (pickDate.isEmpty()) view.dates.first() else pickDate) == d
                                 Text(
                                     // `yy/MM/dd`（26/12/25）既费宽又难读，和资讯页 `MM-dd HH:mm` 是两套（UI 审计 A-016）。
                                     // 统一成 `MM-dd`：年份由页头「连板天梯 · 2026-12-25」与窗口范围承担。
@@ -253,8 +280,7 @@ fun LimitUpScreen(
                         }
                     }
                     // 按梯队从高到低分组；每组第一行是标题「6 板 · N 只」
-                    val groups = rowsOfDay.groupBy { it.boardNum }.toSortedMap(reverseOrder())
-                    groups.forEach { (num, rows) ->
+                    ladderGroups.forEach { (num, rows) ->
                         item(key = "h$shownDay$num") {
                             SectionHeader(
                                 if (num >= 7) "7 板以上 · ${rows.size} 只" else "$num 板 · ${rows.size} 只",
@@ -297,10 +323,7 @@ fun LimitUpScreen(
                     // 「1 日累计 -4208.5 万」和「3 日累计 -1.32 亿」）——**这是两种统计口径，
                     // 不是重复行，也不能相加**。所以按 secid 合并成一只票，票内把每条口径
                     // 各列一行小字；而不是让它在列表里出现两次（第一版就是这样，看起来像重复 bug）。
-                    val grouped = data.rows
-                        .groupBy { it.secid }
-                        .values
-                        .map { rows -> rows.sortedBy { it.rangeDays ?: 1 } }
+                    val grouped = dragonGrouped
                     itemsIndexed(grouped, key = { _, rows -> "d" + rows.first().secid }) { _, rows ->
                         DragonRowView(rows) { state.openSecurity(rows.first().secid, rows.first().name, grouped.map { it.first().secid to it.first().name }) }
                     }
@@ -312,6 +335,34 @@ fun LimitUpScreen(
 }
 
 private enum class LimitTab { LADDER, DRAGON }
+
+/** 天梯视图（A-11）：把「选日 → 窗口判定 → 当日行集」从 DSL 提到组合体的 remember 结果。 */
+private data class LimitLadderView(
+    val day: String,
+    val dates: List<String>,
+    val rows: List<com.ceres.data.hithink.LadderRow>,
+)
+
+/**
+ * A-11 计数探针：LimitUpScreen 里两处派生 remember 的 calculation 真正执行次数。
+ *
+ * 放在生产文件（与 `ChartLegendProbe` / `StockDerivedProbe` 同惯例）：只做一次 `incrementAndGet()`，
+ * 不读取、不参与任何结果。判据见 `tools/smoke/com/ceres/preview/LimitUpDerivedProbe.kt`：
+ * 同输入强制重组（切 tab/切日期/无关状态）→ 分组计数 Δ0；换数据（刷新拿到新对象）→ Δ1。
+ */
+object LimitUpDerivedProbe {
+    val recompositions = java.util.concurrent.atomic.AtomicInteger()
+    val ladderGroupBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val dragonGroupBuilds = java.util.concurrent.atomic.AtomicInteger()
+    fun reset() {
+        recompositions.set(0); ladderGroupBuilds.set(0); dragonGroupBuilds.set(0)
+    }
+    fun snapshot(): Map<String, Int> = linkedMapOf(
+        "recompositions" to recompositions.get(),
+        "ladderGroups" to ladderGroupBuilds.get(),
+        "dragonGroups" to dragonGroupBuilds.get(),
+    )
+}
 
 @Composable
 private fun LoadingText(text: String) {

@@ -33,6 +33,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -43,17 +44,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -124,6 +128,18 @@ fun glassStyle(
 ): GlassStyle {
     val cs = MaterialTheme.colorScheme
     val dark = LocalOsDarkTheme.current
+    val glassAlpha = DisplayPrefs.glassAlpha
+    return remember(kind, level, cs, dark, glassAlpha) { glassStyleOf(kind, level, cs, dark, glassAlpha) }
+}
+
+/** [glassStyle] 的纯函数体（A-13b）：输入全部显式传入，便于 remember 与探针断言。 */
+internal fun glassStyleOf(
+    kind: GlassKind,
+    level: MaterialLevel,
+    cs: ColorScheme,
+    dark: Boolean,
+    glassAlpha: Int,
+): GlassStyle {
     // 悬浮层的"身后"是页面底色，卡片的"身后"是卡片自己的不透明底 —— 两种情况都能安全合成。
     val floatingBase = cs.background
     val cardBase = cs.surfaceContainerLow
@@ -139,7 +155,7 @@ fun glassStyle(
     // 语义刻意做成「档位设上限、滑块只往下调」：α = min(档位默认, glassAlpha/100)。
     // 这样默认 94 时轻档仍是 94%、强档仍是 86% —— 升级过来逐像素不变，往下拖才更透。
     // 卡片只跟随一部分（+0.06），因为卡片身后是滚动内容：全透会把 11sp 数字压到背景上。
-    val sliderAlpha = (DisplayPrefs.glassAlpha.coerceIn(65, 100)) / 100f
+    val sliderAlpha = (glassAlpha.coerceIn(65, 100)) / 100f
     fun floatAlpha(levelDefault: Float): Float = minOf(levelDefault, sliderAlpha)
     fun cardAlpha(levelOpaque: Boolean): Float =
         if (levelOpaque) 1f else minOf(1f, sliderAlpha + 0.06f)
@@ -272,9 +288,13 @@ fun Modifier.glassSurface(
 
     // 只有页面级材质位做过渡；卡片静态（见上面第 1 条）。
     val animated = GlassState.animated && kind != GlassKind.Card
-    val fill = if (animated) animatedGlassColor(style.fill, "g-fill") else style.fill
-    val borderC = if (animated) animatedGlassColor(style.border, "g-border") else style.border
-    val hiC = if (animated) animatedGlassColor(style.topHighlight, "g-hi") else style.topHighlight
+    // A-08：动画颜色**不在组合期解包**。改前 `animatedGlassColor(...) = animateColorAsState(...).value`
+    // 在组合期读值 → 换档的 220ms 里每帧重组 glassSurface 的调用方（悬浮条/底栏整条跟着重组）。
+    // 现在只建 `State<Color>`，`.value` 全部在绘制 lambda 里读（绘制期读只失效绘制，不触发重组）。
+    // 静态分支（卡片/关闭过渡）保持原来的 `.background(fill)` + `.border(...)` 路径，逐像素不变。
+    val fillColorState = if (animated) animateColorAsState(style.fill, tween(GLASS_ANIM_MS), label = "g-fill") else null
+    val borderColorState = if (animated) animateColorAsState(style.border, tween(GLASS_ANIM_MS), label = "g-border") else null
+    val hiColorState = if (animated) animateColorAsState(style.topHighlight, tween(GLASS_ANIM_MS), label = "g-hi") else null
 
     // 阴影参数用 State 持有，只在绘制期解包（组合期零读取 → 动画期间零重组）。
     val shadowAlphaState = if (animated && style.shadowAlpha > 0f) {
@@ -315,23 +335,75 @@ fun Modifier.glassSurface(
     // 已验证：skiko 软件光栅下 `drawRoundRect(color.copy(alpha))` 混合正确
     //（预览 alpha 探针：白底 + `#1D5FBF` α0.20/0.50/0.80 → 209/141/74，与线性插值逐字节相符）。
     m = if (style.fillAlpha >= 0.999f) {
-        m.clip(shape).background(fill)
+        if (fillColorState == null) {
+            m.clip(shape).background(style.fill)
+        } else {
+            // 与 `background(fill)` 同一绘制（clip 之后画满尺寸的 rect），只是颜色在绘制期读
+            m.clip(shape).drawBehind { drawRect(color = fillColorState.value) }
+        }
     } else {
         val fa = style.fillAlpha
-        m.clip(shape).drawBehind {
-            drawRoundRect(color = fill.copy(alpha = fa))
+        if (fillColorState == null) {
+            m.clip(shape).drawBehind {
+                drawRoundRect(color = style.fill.copy(alpha = fa))
+            }
+        } else {
+            m.clip(shape).drawBehind {
+                drawRoundRect(color = fillColorState.value.copy(alpha = fa))
+            }
         }
     }
     // ② 顶部 1dp 高光：一条 rect，被上面的 clip 裁进圆角
     if (hlPx > 0f) {
-        m = m.drawBehind {
-            if (size.width > 0f && size.height > hlPx) {
-                drawRect(color = hiC, topLeft = Offset.Zero, size = Size(size.width, hlPx))
+        if (hiColorState == null) {
+            m = m.drawBehind {
+                if (size.width > 0f && size.height > hlPx) {
+                    drawRect(color = style.topHighlight, topLeft = Offset.Zero, size = Size(size.width, hlPx))
+                }
+            }
+        } else {
+            m = m.drawBehind {
+                if (size.width > 0f && size.height > hlPx) {
+                    drawRect(color = hiColorState.value, topLeft = Offset.Zero, size = Size(size.width, hlPx))
+                }
             }
         }
     }
     // ③ 发丝线
-    m = m.border(1.dp, borderC, shape)
+    if (borderColorState == null) {
+        m = m.border(1.dp, style.border, shape)
+    } else {
+        // 一次性自绘与 `Modifier.border(1.dp, color, shape)` 同一套几何：
+        // RoundedCornerShape → 向内缩半个线宽的 drawRoundRect(Stroke)；其它形状走 Path 描边。
+        // 颜色在绘制期读 borderColorState.value。
+        m = m.drawWithContent {
+            drawContent()
+            // 与 `Modifier.border(1.dp, color, shape)`（foundation 1.7 BorderModifierNode）逐字节同几何：
+            // 线宽 = ceil(1.dp.toPx())（实测 2.75→3px，少这步边缘 AA 差 1394–2796 px）、
+            // 内缩 halfStroke、尺寸 size - strokeWidth、圆角沿用 outline 原值。
+            // 唯一差别只是颜色在绘制期读（borderColorState.value）→ 换档动画不重组调用方。
+            val strokePx = kotlin.math.ceil(1.dp.toPx())
+            val half = strokePx / 2f
+            val color = borderColorState.value
+            val stroke = Stroke(width = strokePx)
+            when (val outline = shape.createOutline(size, layoutDirection, this)) {
+                is Outline.Rounded -> drawRoundRect(
+                    color = color,
+                    topLeft = Offset(half, half),
+                    size = Size(size.width - strokePx, size.height - strokePx),
+                    cornerRadius = outline.roundRect.topLeftCornerRadius,
+                    style = stroke,
+                )
+                is Outline.Rectangle -> drawRect(
+                    color = color,
+                    topLeft = Offset(half, half),
+                    size = Size(size.width - strokePx, size.height - strokePx),
+                    style = stroke,
+                )
+                is Outline.Generic -> drawPath(outline.path, color = color, style = stroke)
+            }
+        }
+    }
     return m
 }
 
@@ -361,10 +433,6 @@ private data class StickerShadowKey(
 )
 
 private val stickerShadowCache = HashMap<StickerShadowKey, ImageBitmap>()
-
-@Composable
-private fun animatedGlassColor(target: Color, label: String): Color =
-    animateColorAsState(target, tween(GLASS_ANIM_MS), label = label).value
 
 
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawStickerShadow(

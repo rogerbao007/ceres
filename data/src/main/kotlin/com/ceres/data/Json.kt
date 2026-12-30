@@ -1,4 +1,5 @@
 package com.ceres.data
+import com.ceres.data.units.FastDouble
 
 
 sealed class JsonValue {
@@ -13,9 +14,9 @@ sealed class JsonValue {
     /** A number kept as raw source text; parse on demand. */
     data class Num(val raw: String) : JsonValue() {
         val isInteger: Boolean get() = raw.indexOf('.') < 0 && raw.indexOf('e') < 0 && raw.indexOf('E') < 0
-        fun toDoubleOr(default: Double): Double = raw.toDoubleOrNull() ?: default
+        fun toDoubleOr(default: Double): Double = FastDouble.parse(raw) ?: default
         fun toLongOr(default: Long): Long =
-            raw.toDoubleOrNull()?.toLong() ?: raw.toLongOrNull() ?: default
+            FastDouble.parse(raw)?.toLong() ?: raw.toLongOrNull() ?: default
         override fun toString() = raw
     }
 
@@ -65,13 +66,13 @@ sealed class JsonValue {
     /** Eastmoney happily returns "-" for "not applicable"; treat any non-numeric as the default. */
     fun asDoubleOr(default: Double = 0.0): Double = when (this) {
         is Num -> toDoubleOr(default)
-        is Str -> value.trim().toDoubleOrNull() ?: default
+        is Str -> FastDouble.parse(value.trim()) ?: default
         else -> default
     }
 
     fun asLongOr(default: Long = 0L): Long = when (this) {
         is Num -> toLongOr(default)
-        is Str -> value.trim().toDoubleOrNull()?.toLong() ?: default
+        is Str -> FastDouble.parse(value.trim())?.toLong() ?: default
         else -> default
     }
 

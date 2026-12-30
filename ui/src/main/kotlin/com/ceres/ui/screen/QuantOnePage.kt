@@ -31,6 +31,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -38,6 +40,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.semantics
@@ -65,7 +68,7 @@ import com.ceres.ui.quant.Strategies
 import com.ceres.ui.quant.FilterDraft
 import com.ceres.ui.quant.aiBatch
 import com.ceres.ui.quant.screeningFilter
-import com.ceres.ui.quant.loadQuantSafe
+import com.ceres.ui.quant.loadQuantPage
 import com.ceres.ui.quant.progressText
 import com.ceres.ui.quant.reduce
 import com.ceres.ui.quant.thresholdLine
@@ -73,29 +76,28 @@ import com.ceres.ui.quant.WATCHLIST_PRESET_ID
 import com.ceres.ui.quant.QuantMemo
 import com.ceres.ui.quant.QuantResult
 import com.ceres.ui.quant.QuantSaved
+import com.ceres.ui.quant.QuantRowProbe
+import com.ceres.ui.quant.countHits
+import com.ceres.ui.quant.dataTimeLine
+import com.ceres.ui.quant.rowsForThreshold
 import com.ceres.data.screen.LocalScreen
 import com.ceres.data.status.SecurityStatusStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.ceres.ui.quant.allRows
-import com.ceres.ui.quant.visibleRows
 import com.ceres.ui.quant.sigOf
 import com.ceres.ui.quant.emptyOf
 import com.ceres.ui.quant.emptyTitle
 import com.ceres.ui.quant.emptyBody
 import com.ceres.ui.quant.summary
 import com.ceres.ui.quant.QuantSource
-import com.ceres.ui.quant.panelWithPreset
 import com.ceres.ui.quant.mergePresetResults
 import com.ceres.ui.quant.retagWatch
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
-import com.ceres.ui.quant.visibleRows
 import com.ceres.ui.theme.DisplayPrefs
 import com.ceres.ui.quant.SortKey
 import com.ceres.ui.quant.aiBatchItems
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -109,6 +111,30 @@ private class ModeCacheEntry(
     val tags: Map<String, List<String>>,
     val snapshotAt: Long?,
 )
+
+/**
+ * 带写入计数的 [MutableState]（A-04 探针 `QuantOneCountProbe` 计 `one` / `scanProgress` 写入次数；
+ * 行为与 `mutableStateOf` 完全相同：读写都落在内部的 Snapshot State 上）。
+ *
+ * 为什么不把计数手写在每个 `one = …` 赋值点：赋值点 20+ 处、以后还会加，漏一处探针就失真；
+ * 包一层 State 在唯一入口（`setValue`）计数，不会漏。只多一次 AtomicInteger 自增（与
+ * `ScrollFreeze.countRow` 同惯例）。
+ */
+class ProbeMutableState<T>(
+    initial: T,
+    private val counter: java.util.concurrent.atomic.AtomicInteger,
+) : MutableState<T> {
+    private val delegate = mutableStateOf(initial)
+    override var value: T
+        get() = delegate.value
+        set(v) {
+            counter.incrementAndGet()
+            delegate.value = v
+        }
+
+    override fun component1(): T = value
+    override fun component2(): (T) -> Unit = { value = it }
+}
 
 /** 派生轴未就绪时等待后台矩阵算完的上限；算完就立刻自动刷新，超时就不再轮询（不假装还会刷）。 */
 private const val DERIVED_AUTO_REFRESH_WAIT_MS = 300_000L
@@ -126,13 +152,17 @@ fun QuantOnePage(
 ) {
     val pal = Pal.current
     val scope = rememberCoroutineScope()
+    // 页可见门（TabKeepAlive 提供）：A-04 的 warm 收集器门控 + 既有状态修订 / 派生轮询门控共用。
+    val pageGate = com.ceres.ui.component.LocalPageGate.current
+    // A-04：`one` 用带写入计数的 State（探针计写入次数；行为与 mutableStateOf 相同）。
     var one by remember(mode0, strategy) {
-        mutableStateOf(
+        ProbeMutableState(
             OneState(
                 mode = mode0,
                 strategy = strategy,
                 threshold = DisplayPrefs.quantScoreThreshold,
-            )
+            ),
+            QuantRowProbe.oneWrites,
         )
     }
     // 评分阈值落盘（接线审查 P2-3，口径见 `DisplayPrefs.stageQuantScoreThreshold`）：
@@ -173,9 +203,28 @@ fun QuantOnePage(
 
     // 契约消费（R12 数据层 `QuantWarmup.state`）：只读，不写。
     // 数据层还没实现时它是 `Idle`，仪表盘就显示"未开始"——**不假装在跑**。
+    // A-04：实时进度单独放一个 State（只有仪表盘进度那一行在组合期读它）；`warm` 只在「进入/离开
+    // Scanning」的边沿写（`warm` 在组合期被 `LaunchedEffect(warm)` 读，tick 级写会让整页重组 →
+    // 全量行/排序/命中数全重算）。
     var warm by remember { mutableStateOf<QuantWarmupState>(QuantWarmupState.Idle) }
+    val scanProgress = remember {
+        ProbeMutableState<QuantWarmupState.Scanning?>(null, QuantRowProbe.progressWrites)
+    }
+    val applyWarm: (QuantWarmupState) -> Unit = { w ->
+        scanProgress.value = w as? QuantWarmupState.Scanning
+        if (w !is QuantWarmupState.Scanning || warm !is QuantWarmupState.Scanning) warm = w
+    }
+    // A-04 隐藏门控：隐藏页不追数据层的 250ms 进度镜像；无 LocalPageGate（预览/非 tab 场景）照常收。
+    // 不引入 `awaitActive()`（A/B 冻结接口）：直接等 `pageGate.active` 这个 snapshot state 变 true。
     LaunchedEffect(Unit) {
-        runCatching { QuantWarmup.state.collectLatest { warm = it } }
+        runCatching {
+            if (pageGate == null || pageGate.active) {
+                QuantWarmup.state.collectLatest { w -> applyWarm(w) }
+            } else {
+                snapshotFlow { pageGate.active }.first { it }
+                QuantWarmup.state.collectLatest { w -> applyWarm(w) }
+            }
+        }
     }
 
 
@@ -191,6 +240,8 @@ fun QuantOnePage(
 
     LaunchedEffect(mode0, strategy) {
         SecurityStatusStore.revision.collectLatest {
+            // B 方案：隐藏的量化页不做「状态修订 → 清成品」重置（否则回来变成「未开始」）
+            if (pageGate?.active == false) return@collectLatest
             if (one.phase == OnePhase.READY && resultStatus != LocalScreen.statusKey()) {
                 one = OneState(mode = one.mode, strategy = one.strategy, threshold = one.threshold,
                     draft = one.draft, presetSel = one.presetSel, snapshotAt = one.snapshotAt)
@@ -226,20 +277,18 @@ fun QuantOnePage(
         val timeout = if (previewForceFail()) 0L else 25_000L
         scope.launch {
             try {
-                val parts = coroutineScope {
-                    chosen.map { ps ->
-                        async {
-                            ps.name to loadQuantSafe(
-                                state.repo,
-                                panelWithPreset(panel, ps.filter, 60),
-                                SortKey.PCT_DESC,
-                                weights,
-                                timeoutMs = timeout,
-                                force = force,
-                            )
-                        }
-                    }.awaitAll()
-                }
+
+                // + 各 preset 只在本轮 C_panel 上精筛 + 确认材料按 secid 在本次扫描内共享；
+                // 返回顺序与 chosen 一致（(preset.name, result) 列表）。
+                val parts = loadQuantPage(
+                    state.repo,
+                    panel,
+                    chosen,
+                    SortKey.PCT_DESC,
+                    weights,
+                    timeoutMs = timeout,
+                    force = force,
+                )
                 if (statusAtStart != LocalScreen.statusKey()) {
                     if (mySeq == scanSeq && one.mode == scanMode) {
                         one = reduce(one, OneEvent.Fail("筛选期间交易状态已更新，请重新筛选"))
@@ -275,13 +324,17 @@ fun QuantOnePage(
                 val nowAt = System.currentTimeMillis()
                 val snapAt = if (one.mode == scanMode) one.snapshotAt else null
                 val sessionKey = runCatching { com.ceres.data.screen.SnapshotBank.sessionKeyFor(nowAt) }.getOrDefault("")
+                // B6a：SWR 返回旧值时 stale=true（数据层「旧盘快照 …（后台刷新中）」= 旧盘立返、后台还在刷）。
+                // 契约：stale 必须在 UI 显眼处报数据时间（`dataTimeLine`）；做不到展示就不做 SWR。
+                val staleResult = oks.any { it.second.note?.startsWith("旧盘快照") == true } ||
+                    merged.note?.startsWith("旧盘快照") == true
 
                 if (mySeq == scanSeq && one.mode == scanMode) {
                     resultStatus = statusAtStart
-                    one = reduce(one, OneEvent.Done(merged))
+                    one = reduce(one, OneEvent.Done(merged, stale = staleResult))
                     one = reduce(one, OneEvent.Tags(tags))
                 }
-                if (oks.any { it.second.note?.startsWith("旧盘快照") == true }) return@launch
+                if (staleResult) return@launch
                 modeCache[savedKey] = ModeCacheEntry(savedKey, nowAt, sessionKey, merged, tags, snapAt)
                 val rowsForSaved = allRows(
                     OneState(mode = scanMode, threshold = one.threshold, hits = merged.hits, scores = merged.scores),
@@ -308,7 +361,8 @@ fun QuantOnePage(
             resultStatus = LocalScreen.statusKey()
             one = reduce(one, OneEvent.Done(mem.result))
             one = reduce(one, OneEvent.Tags(mem.tags))
-            mem.snapshotAt?.let { one = reduce(one, OneEvent.Snapshot(it)) }
+            // B6a：数据时间 = 快照时刻；不知道就用成品落盘时刻（`at`）兜底，UI 显眼处要能报出时间。
+            one = reduce(one, OneEvent.Snapshot(mem.snapshotAt ?: mem.at))
             return true
         }
         val slot = QuantSaved.slotOf(one.mode)
@@ -320,7 +374,7 @@ fun QuantOnePage(
             modeCache[key] = ModeCacheEntry(key, saved.at, saved.sessionKey, r, saved.tags, saved.snapshotAt)
             one = reduce(one, OneEvent.Done(r))
             one = reduce(one, OneEvent.Tags(saved.tags))
-            saved.snapshotAt?.let { one = reduce(one, OneEvent.Snapshot(it)) }
+            one = reduce(one, OneEvent.Snapshot(saved.snapshotAt ?: saved.at))
             return true
         }
         return false
@@ -369,6 +423,8 @@ fun QuantOnePage(
 
                 // 已恢复的成品（READY，含 0 命中）与还没筛过的 IDLE 都不动 ——
 
+                // A-04：`warm` 只在进入 Scanning 的边沿变一次 → 这里只在「进入」时写这一次 one；
+                // 扫描期间的每 250ms 进度改写 `scanProgress`，不再写 `one`。
                 if (one.phase == OnePhase.SCANNING || one.phase == OnePhase.WARMING) {
                     one = reduce(one, OneEvent.Progress(w.phase, w.done, w.total, w.unit))
                 }
@@ -410,6 +466,7 @@ fun QuantOnePage(
         while (waited < DERIVED_AUTO_REFRESH_WAIT_MS) {
             kotlinx.coroutines.delay(2000L)
             waited += 2000
+            if (pageGate?.active == false) continue
             val st = runCatching { state.repo.derivedStatus() }.getOrNull()
             if ((st as? com.ceres.data.Result.Ok)?.value?.ready == true) {
                 derivedAutoWaiting = false
@@ -449,9 +506,29 @@ fun QuantOnePage(
         val sel = if (one.presetSel.isEmpty()) "本档全部预设" else one.presetSel.sorted().joinToString("、")
         "条件：" + base + " · 预设：" + sel
     }
-    val rows = visibleRows(one)
-    val shownRows = if (showAll) rows else rows.take(60)
-    val scannedRowCount = rows.count { it.score != null && it.score!! >= one.threshold }
+    // A-04：阈值无关全量行（排序只跟「评分/命中/标签/勾选预设」变，**不含 threshold**）→ 阈值拖动
+    // 只从 baseRows 派生命中数/显示行（不重排）。键取这四个字段：数据类 copy 未改它们的引用 →
+    // equals 命中 remember（阈值拖动时它们引用不变）。
+    val baseRows = remember(one.scores, one.hits, one.tags, one.presetSel) {
+        com.ceres.ui.quant.baseRows(one)
+    }
+    val hitCount = remember(baseRows, one.threshold) { countHits(baseRows, one.threshold) }
+    val rows = remember(baseRows, one.threshold) { rowsForThreshold(baseRows, one.threshold) }
+    val shownRows = remember(rows, showAll) { if (showAll) rows else rows.take(60) }
+
+    // B13：把派生行体积上报给 UI 侧的 MemoryBudget CalcBudget（A-04 持有者：只统计不裁），
+
+    val shownSecids = remember(shownRows) { shownRows.map { it.secid } }
+    SideEffect {
+        com.ceres.ui.perf.UiMemoryHolders.QuantOneDerivedBudget.report(baseRows.size, rows.size, shownRows.size)
+        com.ceres.ui.perf.UiMemoryHolders.QuantOneWindow.setIds(shownSecids)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            com.ceres.ui.perf.UiMemoryHolders.QuantOneDerivedBudget.report(0, 0, 0)
+            com.ceres.ui.perf.UiMemoryHolders.QuantOneWindow.clear()
+        }
+    }
 
     // C11/C07 依赖：页面数字 dump（scanned/hits/shown 必须同源）。
     if (PageDump.enabled) {
@@ -461,7 +538,7 @@ fun QuantOnePage(
             hits = one.scan.hits,
             shown = shownRows.size,
         )
-        PageDump.disclosure(progressText(one) + " · " + thresholdLine(one))
+        PageDump.disclosure(progressText(scanProgress.value, one) + " · " + thresholdLine(one, hitCount))
     }
 
     LazyColumn(
@@ -486,7 +563,7 @@ fun QuantOnePage(
                         Text("全市场快照", fontSize = 15.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium)
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            progressText(one),
+                            progressText(scanProgress.value, one),
                             style = MaterialTheme.typography.labelSmall,
                             color = if (one.phase == OnePhase.FAILED) MaterialTheme.colorScheme.onSurfaceVariant
                             else pal.accent,
@@ -512,6 +589,19 @@ fun QuantOnePage(
                 }
                 Spacer(Modifier.height(6.dp))
                 SnapshotBadge(one, pal)
+                // B6a：数据时间 / 旧数据提示行（显眼处）。stale（SWR 旧值）→ 先报旧、再说时间与刷新；
+                // 正常 READY 且拿得到数据时间 → `数据时间 HH:mm`；IDLE/拿不到 → 不占版面。
+                val dataLine = dataTimeLine(one)
+                if (dataLine != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        dataLine,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (one.stale) androidx.compose.ui.text.font.FontWeight.Medium else null,
+                        color = if (one.stale) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
 
                 if (derivedAutoWaiting) {
                     Spacer(Modifier.height(4.dp))
@@ -586,7 +676,7 @@ fun QuantOnePage(
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        "评分阈值 ${one.threshold} · ${thresholdLine(one)}",
+                        "评分阈值 ${one.threshold} · ${thresholdLine(one, hitCount)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = pal.accent,
                     )
@@ -594,7 +684,7 @@ fun QuantOnePage(
                 if (expanded) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "评分阈值 ${one.threshold} · ${thresholdLine(one)}",
+                        "评分阈值 ${one.threshold} · ${thresholdLine(one, hitCount)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = pal.accent,
                     )
@@ -824,7 +914,7 @@ fun QuantOnePage(
                     when (one.phase) {
                         OnePhase.READY -> if (one.financeBlocked && one.hits.isEmpty()) {
                             "财务未备齐（行情已扫，命中未判定）"
-                        } else "≥${one.threshold} 分 $scannedRowCount 只（命中 ${one.hits.size} 只）"
+                        } else "≥${one.threshold} 分 $hitCount 只（命中 ${one.hits.size} 只）"
                         OnePhase.SCANNING -> "扫描中…"
                         OnePhase.WARMING -> "全市场首扫中…"
                         OnePhase.FAILED -> "取数失败"
@@ -973,6 +1063,7 @@ private fun SnapshotBadge(s: OneState, pal: com.ceres.ui.theme.StockPalette) {
 /** 一行结果：名称/代码 · 价格涨跌 · 评分 · 策略标签 · 缺项 + 行内 AI。 */
 @Composable
 private fun RowCard(r: OneRow, pal: com.ceres.ui.theme.StockPalette, onOpen: () -> Unit, onAi: () -> Unit) {
+    // ui-size-ok: 卡片行间 8dp 与同卡内其它 8dp 同档
     Spacer(Modifier.height(8.dp))
     OsCard(Modifier.fillMaxWidth(), onClick = onOpen) {
         Row(verticalAlignment = Alignment.CenterVertically) {

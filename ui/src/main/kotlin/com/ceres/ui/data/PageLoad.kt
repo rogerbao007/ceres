@@ -63,6 +63,7 @@ fun rememberPageFetch(
     reason: String,
     refreshSeconds: Int,
     refreshTick: Int = 0,
+    retainKey: String? = null,
 ): PageFetch {
     val key = "page:${caller.name}:${market.name}:${secids.joinToString(",")}:$reason:$refreshTick"
     return rememberData(
@@ -70,6 +71,7 @@ fun rememberPageFetch(
         initial = PageFetch(),
         refreshSeconds = refreshSeconds,
         market = market.clockMarketOrDefault(),
+        retainKey = retainKey,
     ) {
         Result.Ok(
             loadPage(

@@ -1,4 +1,5 @@
 package com.ceres.data.local
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Bar
 import com.ceres.data.Board
@@ -373,7 +374,7 @@ object Skeletons {
                 if (p.size < QUOTE_COLUMNS.size) continue
                 val secid = cell(p, "secid") ?: continue
                 if (!secid.contains('.')) continue
-                val price = cell(p, "price")?.toDoubleOrNull() ?: continue
+                val price = FastDouble.parse(cell(p, "price")) ?: continue
                 val partial = LinkedHashSet<String>()
                 fun dbl(col: String, fallback: Double = 0.0): Double {
                     val raw = cell(p, col)
@@ -381,7 +382,7 @@ object Skeletons {
                         partial.add(col)
                         return fallback
                     }
-                    val v = raw.toDoubleOrNull()
+                    val v = FastDouble.parse(raw)
                     if (v == null || v.isNaN() || v.isInfinite()) {
                         partial.add(col)
                         return fallback
@@ -456,7 +457,7 @@ object Skeletons {
                 flat = p[2].toIntOrNull() ?: 0,
                 up = p[3].toIntOrNull() ?: 0,
                 limitUp = p[4].toIntOrNull() ?: 0,
-                totalAmount = p[5].toDoubleOrNull() ?: 0.0,
+                totalAmount = FastDouble.parse(p[5]) ?: 0.0,
                 stale = true,
                 at = at,
             )
@@ -479,10 +480,10 @@ object Skeletons {
                 if (p.size < 8) continue
                 out.add(
                     Board(
-                        code = p[0], name = p[1], pct = p[2].toDoubleOrNull() ?: 0.0,
+                        code = p[0], name = p[1], pct = FastDouble.parse(p[2]) ?: 0.0,
                         upCount = p[3].toIntOrNull() ?: 0, downCount = p[4].toIntOrNull() ?: 0,
-                        leaderName = p[5], leaderPct = p[6].toDoubleOrNull() ?: 0.0,
-                        netInflow = p[7].toDoubleOrNull() ?: 0.0,
+                        leaderName = p[5], leaderPct = FastDouble.parse(p[6]) ?: 0.0,
+                        netInflow = FastDouble.parse(p[7]) ?: 0.0,
                         stale = true, at = at,
                         codeKind = if (p.size > 8) runCatching { BoardCodeKind.valueOf(p[8]) }.getOrDefault(BoardCodeKind.BK) else BoardCodeKind.BK,
                     ),
@@ -518,10 +519,10 @@ object Skeletons {
                 when (p[0]) {
                     "Q" -> quote = quotes.decode(line.substring(2), at)?.firstOrNull()
                     "B" -> if (p.size >= 3) bids.add(
-                        com.ceres.data.BookLevel(p[1].toDoubleOrNull() ?: 0.0, p[2].toDoubleOrNull() ?: 0.0),
+                        com.ceres.data.BookLevel(FastDouble.parse(p[1]) ?: 0.0, FastDouble.parse(p[2]) ?: 0.0),
                     )
                     "A" -> if (p.size >= 3) asks.add(
-                        com.ceres.data.BookLevel(p[1].toDoubleOrNull() ?: 0.0, p[2].toDoubleOrNull() ?: 0.0),
+                        com.ceres.data.BookLevel(FastDouble.parse(p[1]) ?: 0.0, FastDouble.parse(p[2]) ?: 0.0),
                     )
                 }
             }

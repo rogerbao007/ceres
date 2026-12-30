@@ -1,4 +1,5 @@
 package com.ceres.data.emf10
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.DividendRecord
 import com.ceres.data.Result
@@ -105,8 +106,8 @@ object EmF10Source {
         // ① 优先认"每N股/份…派X"的固定句式：分母 N 是公告口径，不是歧义数字
         val m = Regex("""每\s*(\d+(?:\.\d+)?)?\s*[股份]?\s*派\s*([^0-9]*?)\s*(\d+(?:\.\d+)?)""").find(text)
         if (m != null) {
-            val denom = m.groupValues[1].toDoubleOrNull() ?: 1.0
-            val amount = m.groupValues[3].toDoubleOrNull()
+            val denom = FastDouble.parse(m.groupValues[1]) ?: 1.0
+            val amount = FastDouble.parse(m.groupValues[3])
             // 句式里除金额外还有别的数字（如"派0.5元及特别股息0.2元"）→ 不猜
             val rest = text.removeRange(m.range.first, m.range.last + 1)
             if (amount != null && denom > 0 && Regex("""\d""").containsMatchIn(rest)) return null to currency
@@ -114,7 +115,7 @@ object EmF10Source {
         }
         val nums = Regex("""\d+(?:\.\d+)?""").findAll(text).toList()
         if (nums.size != 1) return null to currency
-        return nums[0].value.toDoubleOrNull() to currency
+        return FastDouble.parse(nums[0].value) to currency
     }
 
     private fun toDividend(row: JsonValue, hk: Boolean): DividendRecord? {

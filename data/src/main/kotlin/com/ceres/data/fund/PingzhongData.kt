@@ -1,4 +1,5 @@
 package com.ceres.data.fund
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Json
 import com.ceres.data.JsonValue
@@ -98,7 +99,7 @@ object PingzhongData {
             val s = series.getOrNull(i) as? JsonValue.Obj ?: continue
             val yi = s.num("y")
             if (yi <= 0.0) continue
-            val mom = s.str("mom").removeSuffix("%").toDoubleOrNull()
+            val mom = FastDouble.parse(s.str("mom").removeSuffix("%"))
             out.add(ScalePoint(date, yi, mom))
         }
         return if (out.size <= MAX_SCALE_POINTS) out else out.subList(out.size - MAX_SCALE_POINTS, out.size)
@@ -210,7 +211,7 @@ object PingzhongData {
                     workTime = o.str("workTime"),
                     fundSize = o.str("fundSize"),
                     tenureReturnPct = tenure?.takeIf { !it.isNaN() },
-                    powerAvr = power?.str("avr")?.toDoubleOrNull(),
+                    powerAvr = FastDouble.parse(power?.str("avr")),
                     powerScores = scores,
                 )
             )
@@ -259,7 +260,7 @@ object PingzhongData {
             items.add((cats[i].asStringOrNull() ?: "维度${i + 1}") to d)
         }
         if (items.isEmpty()) return null
-        return Evaluation(avr = o.str("avr").toDoubleOrNull(), items = items)
+        return Evaluation(avr = FastDouble.parse(o.str("avr")), items = items)
     }
 
     /** 一次性把两块都解析出来（探针与仓库共用，避免两处各写一遍）。 */

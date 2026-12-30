@@ -109,17 +109,25 @@ fun rememberFitFontSize(
     val measurer = rememberTextMeasurer(cacheSize = 64)
     val density = LocalDensity.current
     val widthPx = with(density) { maxWidth.roundToPx() }
+    // A-13b：候选字号与对应 TextStyle 只随（档位/字重/字号上下限/字距）变——提成 remembered 列表后，
+    // 每格文本变化触发的重新拟合不再每候选新建一次 TextStyle（改前：每次最多 3 个新对象）。
+    // 拟合结果本身仍不进缓存（键盘空间大、收益未量，评审结论：不加"拟合字号缓存"）。
+    val candidates = remember(tier, weight, maxSp, minSp, letterSpacingSp) {
+        numFontCandidates(tier, maxSp, minSp).map { sp ->
+            sp to TextStyle(
+                fontSize = sp.sp,
+                fontWeight = weight,
+                letterSpacing = letterSpacingSp.sp,
+            )
+        }
+    }
     return remember(text, tier, widthPx, weight, maxSp, minSp, letterSpacingSp) {
         if (widthPx <= 0) return@remember minSp.sp
         var chosen = minSp
-        for (sp in numFontCandidates(tier, maxSp, minSp)) {
+        for ((sp, style) in candidates) {
             val layout = measurer.measure(
                 text = text,
-                style = TextStyle(
-                    fontSize = sp.sp,
-                    fontWeight = weight,
-                    letterSpacing = letterSpacingSp.sp,
-                ),
+                style = style,
                 maxLines = 1,
                 softWrap = false,
                 constraints = Constraints(maxWidth = widthPx),

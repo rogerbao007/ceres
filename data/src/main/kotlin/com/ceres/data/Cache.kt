@@ -1,4 +1,5 @@
 package com.ceres.data
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.clock.CacheRevalidate
 import com.ceres.data.local.LocalStore
@@ -283,6 +284,10 @@ class RepoCache(
     private val coalesced = AtomicLong()
     /** 因"结果残缺"而拒绝落盘的次数（探针据此断言磁盘文件数不增加）。 */
     private val diskSkipped = AtomicLong()
+    /** B5：同值且磁盘文件仍在，跳过 encode/writeDisk/onStored 的次数。 */
+    private val storeSkippedSameCount = AtomicLong()
+    /** B5：实际进入落盘路径（encode + writeDisk + onStored）的次数。 */
+    private val storeDiskWritesCount = AtomicLong()
     private var version = 0L
     private var writes = 0
 
@@ -661,7 +666,16 @@ class RepoCache(
         quotaBytes = quota,
         memBytes = synchronized(lock) { memBytes },
         memBudgetBytes = memBudget,
+        storeSkippedSame = storeSkippedSameCount.get(),
+        storeDiskWrites = storeDiskWritesCount.get(),
+        decodedHits = local?.decodedHits() ?: 0L,
+        decodedMisses = local?.decodedMisses() ?: 0L,
+        decodedEvictions = local?.decodedEvictions() ?: 0L,
+        decodedBytes = local?.decodedCacheBytes() ?: 0L,
     )
+
+    fun storeSkippedSame(): Long = storeSkippedSameCount.get()
+    fun storeDiskWrites(): Long = storeDiskWritesCount.get()
 
     /**
      * 给人看的一行（设置页直接显示）：
@@ -899,8 +913,9 @@ class RepoCache(
         // 所以只对「新旧都是 Ok」的情况比较，其余一律不计（不是"值变了"，是"这次没取到"）。
         val prevOk = synchronized(lock) { mem[key]?.value as? Result<T> }
         val newOk = value as? Result.Ok<T>
+        val sameValue = newOk != null && prevOk is Result.Ok && prevOk.value == newOk.value
         if (newOk != null && prevOk is Result.Ok) {
-            com.ceres.data.perf.Cadence.onSample(key, changed = prevOk.value != newOk.value)
+            com.ceres.data.perf.Cadence.onSample(key, changed = !sameValue)
         }
         synchronized(lock) {
             putLocked(
@@ -912,6 +927,12 @@ class RepoCache(
         }
         val ok = value as? Result.Ok<T>
         if (ok != null && kind.persist && codec != null) {
+            // B5（B12）：同值且磁盘文件仍在 → 只刷新内存 Entry 的 at/fetchedAt/TTL/version 与 Cadence，
+            // 不重复 encode、不写盘、不重灌本地库。磁盘缺失/首次/值变仍照常落盘（onStored 回调也不跳）。
+            if (sameValue && fileFor(key)?.isFile == true) {
+                storeSkippedSameCount.incrementAndGet()
+                return
+            }
             // 只编一次：磁盘文件与「本地库索引」用的是同一份 payload，
             // 否则同一份 K 线会被序列化两次（十只自选 × 120 根，编码开销不小）
             val payload = try {
@@ -923,6 +944,7 @@ class RepoCache(
             val safe = payload != null && (codec.diskSafe?.invoke(ok.value) ?: true)
             if (payload != null && !safe) diskSkipped.incrementAndGet()
             if (payload != null && safe) {
+                storeDiskWritesCount.incrementAndGet()
                 kotlinx.coroutines.withContext(com.ceres.data.perf.Pools.local) {
                     writeDisk(key, kind, payload, tag)
                     local?.onStored(key, payload)
@@ -1359,6 +1381,15 @@ data class CacheCounters(
     val memBudgetBytes: Long = 0L,
     /** 因结果残缺（缺 name/换手/PE/涨跌停）而拒绝落盘的次数。 */
     val diskSkipped: Long = 0L,
+    /** B5：同值且盘上文件仍在，跳过 encode/writeDisk/onStored 的次数。 */
+    val storeSkippedSame: Long = 0L,
+    /** B5：实际进入落盘路径（encode + writeDisk + onStored）的次数。 */
+    val storeDiskWrites: Long = 0L,
+    /** B5：解码缓存计数（来自 LocalStore，随 Cache.counters() 一并汇总）。 */
+    val decodedHits: Long = 0L,
+    val decodedMisses: Long = 0L,
+    val decodedEvictions: Long = 0L,
+    val decodedBytes: Long = 0L,
 ) {
     /** 真正打到网络的次数 = 同步取数 + 后台刷新（合并掉的调用不算）。 */
     val networkCalls: Long get() = misses + refreshes
@@ -1449,7 +1480,7 @@ object CacheCodecs {
 
     private fun String.num(): Double {
         val t = if (indexOf(' ') < 0) this else trim()
-        return t.toDoubleOrNull() ?: 0.0
+        return FastDouble.parse(t) ?: 0.0
     }
 
     // ------------------------------------------------------------------ quotes
@@ -1834,7 +1865,7 @@ object CacheCodecs {
      */
     private fun optNum(v: Double?): String = if (v != null && v.isFinite()) v.toString() else ""
 
-    private fun String.optNum(): Double? = trim().toDoubleOrNull()
+    private fun String.optNum(): Double? = FastDouble.parse(trim())
 
     val financials: CacheCodec<FinancialReport> = CacheCodec(
         encode = { rep ->

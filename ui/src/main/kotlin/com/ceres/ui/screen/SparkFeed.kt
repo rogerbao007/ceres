@@ -113,12 +113,16 @@ private class SparkRound {
     var tick: Any? = null
     /** 上一轮交出去的 SparkSeries（引用复用用）。 */
     var prev: Map<String, SparkSeries> = emptyMap()
+    /** A-13a：已经尝试过磁盘补齐（`cachedTrends`）的 secid —— 每只只补一次，不会每轮都去读盘。 */
+    val diskTried: MutableSet<String> = HashSet()
 }
 
 /**
  * 页面公用：给定一组 secid，返回每只票的 sparkline 数据（`Map<secid, SparkSeries>`）。
  *
- * - 首帧：同步 `cachedTrends` 种子（磁盘/内存分时，零网络）先画出来；
+ * - 首帧：同步 `cachedTrendsMemory` 种子（**只查内存层，不读盘不解码**，零网络）先画出来；
+ *   磁盘里的旧分时在 `rememberData` 的挂起块里补（跑在 IO 线程）—— 冷盘首帧可以暂时没有 spark，
+ *   此时留空/占位，不画 0（缺≠0）；
  * - 每轮（与页面同一轮询周期）：由 [planSparkRefresh] 决定刷新名单——
  *   有缺口先补齐（≤ `SPARK_BULK_MAX`）、离开很久回来 / 换时段**整批补刷**、
  *   其余每轮轮转最久没刷的 `SPARK_FETCH_BUDGET` 只；
@@ -136,13 +140,20 @@ fun rememberSparkSeries(
     market: MarketClock.ClockMarket = MarketClock.ClockMarket.CN,
     /** 页面的手动重试计数（自选/行情页的 `retryTick`）：变了就整批补刷（不受轮转预算限制）。 */
     retryTick: Any? = null,
+    /**
+     * A 方案保活键（不含 ids：拖拽排序不换 key；retained Map 按当前 ids 过滤后再用）。
+     * 同一页有多个 `rememberSparkSeries`（榜单走势 / 指数走势）时必须给不同的键。
+     */
+    retainKey: String? = null,
 ): Map<String, SparkSeries> {
     val ids = remember(secids) { secids.distinct() }
-    // 首帧种子：同步从缓存捞（0ms 出画面），网络结果回来后被替换
+    // A-13a：首帧种子只取纯内存层（`cachedTrendsMemory`：不读盘、不解码），组合期/主线程零磁盘 IO。
+    // 内存未命中（冷盘）的票这里就是没有 spark（Map 里没有键 → 画占位虚线，**不编 0**），
+    // 磁盘里的旧分时在下面 rememberData 的挂起块里补（withContext(IO)）。
     val seed = remember(ids) {
         val m = LinkedHashMap<String, SparkSeries>()
         for (sid in ids) {
-            val pts = runCatching { repo.cachedTrends(sid) }.getOrNull().orEmpty()
+            val pts = runCatching { repo.cachedTrendsMemory(sid) }.getOrNull().orEmpty()
             if (pts.size > 3) m[sid] = sparkSeriesFromTrends(sid, pts)
         }
         m
@@ -151,11 +162,18 @@ fun rememberSparkSeries(
     val accum = remember { HashMap<String, Pair<SparkSeries, Long>>() }
     val round = remember { SparkRound() }
     val key = "sparkfeed:" + ids.joinToString(",") + ":" + retryTick
-    return rememberData(key, seed, DisplayPrefs.quoteRefreshSeconds, market = market) {
+    val raw = rememberData(key, seed, DisplayPrefs.quoteRefreshSeconds, market = market, retainKey = retainKey) {
         val now = System.currentTimeMillis()
         val alive = ids.toHashSet()
         accum.keys.retainAll(alive)
         for ((sid, s) in seed) if (!accum.containsKey(sid)) accum[sid] = s to 0L
+        // A-13a：磁盘补齐（本块在 withContext(IO) 里跑，不在主线程）。每只票只尝试一次；
+        // 补到的也记 fetchedAt=0（本进程还没抓过）——与旧「磁盘种子」同一语义：首轮 fill 照常刷新。
+        val diskNow = ids.filter { !accum.containsKey(it) && round.diskTried.add(it) }
+        for (sid in diskNow) {
+            val pts = runCatching { repo.cachedTrends(sid) }.getOrNull().orEmpty()
+            if (pts.size > 3) accum[sid] = sparkSeriesFromTrends(sid, pts) to 0L
+        }
         val session = MarketClock.sessionState(market).session.name
         val byAge = { sid: String -> accum[sid]?.second ?: 0L }
         val plan = if (round.at > 0L && round.tick != retryTick) {
@@ -201,6 +219,11 @@ fun rememberSparkSeries(
         round.session = session
         round.tick = retryTick
         Result.Ok(kept)
+    }
+    // 保活下来的 Map 可能含已不在当前 ids 里的 secid（榜单换档/自选增删）：按当前 ids 过滤。
+    // 没有多余键时直接返回原引用（滚动期引用复用不能断）。
+    return remember(raw, ids) {
+        if (raw.keys.all { it in ids }) raw else raw.filterKeys { it in ids }
     }
 }
 

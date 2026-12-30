@@ -292,7 +292,11 @@ internal fun clearCache(repo: com.ceres.data.MarketRepository): ClearCacheResult
         ?: return ClearCacheResult(ok = false, freedBytes = 0L, failure = "这个数据源没有缓存层（cacheAdmin 为空）")
     return runCatching { admin.clearCache() }
         .fold(
-            onSuccess = { bytes -> ClearCacheResult(ok = true, freedBytes = bytes) },
+            onSuccess = { bytes ->
+                // 缓存清空了，页面保活的速记（A 方案）也一起清：否则清完回来首帧还是旧值
+                com.ceres.ui.component.PageRetain.clear()
+                ClearCacheResult(ok = true, freedBytes = bytes)
+            },
             onFailure = { e ->
                 ClearCacheResult(ok = false, freedBytes = 0L, failure = "清空失败：" + (e.message ?: e.javaClass.simpleName))
             },

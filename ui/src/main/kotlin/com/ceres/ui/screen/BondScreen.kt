@@ -1021,6 +1021,7 @@ private fun BondDetailBody(state: AppState, d: BondDetail, openClause: Boolean, 
                 if (points.size > 2 && prevClose > 0) {
                     IntradayChart(
                         points = points,
+                        identityKey = "bond:${b.secid}",
                         prevClose = prevClose,
                         // 转债价格普遍 3 位小数（130.788），漏传就落默认 2 位、hero 与轴/十字读数对不上（r3s-03）
                         priceDigits = priceDigitsOf(b.secid),

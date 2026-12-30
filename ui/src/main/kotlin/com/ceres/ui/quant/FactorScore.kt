@@ -237,11 +237,23 @@ object QuantScore {
      *
      * 返回顺序与输入一致；`total == null` 表示这只票一个因子都算不出来。
      */
-    fun score(inputs: List<ScoreInput>, w: FactorWeights): List<ItemScore> {
-        if (inputs.isEmpty()) return emptyList()
-        val aiW = w.ai.coerceIn(0.0, AI_WEIGHT_CAP)
+    /** B2 探针计数：分位表构建次数 / 实际参与打分的行数（含局部重算）。 */
+    @Volatile
+    var probeRankBuildsForTest: Int = 0
+        private set
 
-        // 1) 每个因子先算出全批的分位（并列用平均名次）
+    @Volatile
+    var probeScoredRowsForTest: Long = 0L
+        private set
+
+    fun resetProbeCounters() {
+        probeRankBuildsForTest = 0
+        probeScoredRowsForTest = 0L
+    }
+
+    /** 1) 每个因子先算出全批的分位（并列用平均名次）。 */
+    private fun buildRanks(inputs: List<ScoreInput>): Map<String, Map<String, Double>> {
+        probeRankBuildsForTest++
         val rank = HashMap<String, Map<String, Double>>()   // factorId → secid → pct
         for (spec in SPECS) {
             val vals = ArrayList<Triple<String, Double, Boolean>>(inputs.size)
@@ -266,6 +278,25 @@ object QuantScore {
             }
             rank[spec.id] = out
         }
+        return rank
+    }
+
+    /** B2：允许调用方复用同一次的排序表（scoreBatchFor 的 base/AI 两阶段只建一次 rank）。 */
+    internal fun ranksFor(inputs: List<ScoreInput>): Map<String, Map<String, Double>> = buildRanks(inputs)
+
+    fun score(inputs: List<ScoreInput>, w: FactorWeights): List<ItemScore> {
+        if (inputs.isEmpty()) return emptyList()
+        return scoreWithRanks(inputs, w, buildRanks(inputs))
+    }
+
+    internal fun scoreWithRanks(
+        inputs: List<ScoreInput>,
+        w: FactorWeights,
+        rank: Map<String, Map<String, Double>>,
+    ): List<ItemScore> {
+        if (inputs.isEmpty()) return emptyList()
+        probeScoredRowsForTest += inputs.size
+        val aiW = w.ai.coerceIn(0.0, AI_WEIGHT_CAP)
 
         // 2) 逐只汇总：族内平均 → 族间加权；分母只算"参与了的"
         return inputs.map { inp ->
@@ -456,22 +487,34 @@ object QuantScoreInputs {
         flowBySecid: Map<String, com.ceres.data.FlowSnapshot> = emptyMap(),
         flowRequested: Int = flowBySecid.size,
         flowNote: String? = null,
-    ): QuantScoreBatch {
+    /** B7：`applyRich` 已经读过的派生行（同一页复用，不再二次读矩阵）；null = 自己读一次。 */
+    prefetchedDerivedRows: Map<String, com.ceres.data.localdb.DerivedMatrix.Row>? = null,
+    prefetchedDerivedError: String? = null,
+    /** B1：同页多预设共享的扫描句柄（派生行/财务快照按 secid 复用）。 */
+    scanContext: QuantScanContext? = null,
+): QuantScoreBatch {
         val ids = quotes.map { it.secid }.toHashSet()
-        val rows = HashMap<String, com.ceres.data.localdb.DerivedMatrix.Row>(ids.size)
         var matrixNote: String? = null
-        if (ids.isNotEmpty()) {
-            // `derivedScan` 的返回值里**不带**命中行的值（`ScanResult.Hit` 只有 secid+missing），
-            // 所以这里借谓词把 Row 顺手抄下来、并一律返回 false（"我不要求命中，只要值"）。
-            val scan: com.ceres.data.Result<*> = try {
-                repo.derivedScan { secid, row ->
-                    if (secid in ids) rows[secid] = row
-                    false
+        val rows: Map<String, com.ceres.data.localdb.DerivedMatrix.Row> = if (prefetchedDerivedRows != null) {
+            if (prefetchedDerivedError != null) matrixNote = "派生矩阵读取失败：$prefetchedDerivedError"
+            if (prefetchedDerivedError != null) emptyMap() else prefetchedDerivedRows
+        } else {
+            var fetched: Map<String, com.ceres.data.localdb.DerivedMatrix.Row> = emptyMap()
+            if (ids.isNotEmpty()) {
+                // B7：按 secid 读行（O(请求码数)），不再用全表 derivedScan 的谓词"顺手抄值"。
+                try {
+                    val r = if (scanContext != null) scanContext.derivedRows(repo) else repo.derivedRows(ids.toList())
+                    when (r) {
+                        is com.ceres.data.Result.Ok -> fetched = if (scanContext != null) {
+                            r.value.rows.filterKeys { it in ids }
+                        } else r.value.rows
+                        is com.ceres.data.Result.Err -> matrixNote = "派生矩阵读取失败：${r.message}"
+                    }
+                } catch (t: Throwable) {
+                    matrixNote = "派生矩阵读取失败：读取异常：" + (t.message ?: t::class.simpleName)
                 }
-            } catch (t: Throwable) {
-                com.ceres.data.Result.Err("读取异常：" + (t.message ?: t::class.simpleName))
             }
-            if (scan is com.ceres.data.Result.Err) matrixNote = "派生矩阵读取失败：${scan.message}"
+            fetched
         }
         // 估值族的两处补位（都在**这一处**做，界面与探针走同一条路径）：
         //
@@ -498,7 +541,9 @@ object QuantScoreInputs {
             }
         var fundNote: String? = null
         val fund: Map<String, com.ceres.data.FundamentalBrief> = try {
-            when (val r = repo.fundamentals(quotes.map { it.secid })) {
+            val r = scanContext?.fundamentals(repo, quotes.map { it.secid })
+                ?: repo.fundamentals(quotes.map { it.secid })
+            when (r) {
                 is com.ceres.data.Result.Ok -> r.value
                 is com.ceres.data.Result.Err -> {
                     fundNote = "财务快照失败：${r.message}"

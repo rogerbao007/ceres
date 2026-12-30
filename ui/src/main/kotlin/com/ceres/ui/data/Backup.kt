@@ -3,6 +3,7 @@ package com.ceres.ui.data
 import com.ceres.data.Json
 import com.ceres.data.JsonValue
 import com.ceres.data.MarketMode
+import com.ceres.data.units.FastDouble
 import com.ceres.ui.theme.DisplayPrefs
 import com.ceres.ui.theme.PrefSpecs
 import java.io.File
@@ -502,7 +503,7 @@ object BackupCollector {
     /** 类型自检：和 [DisplayPrefs.applySnapshot] 的接受条件保持一致（那边写不进就会返回值）。 */
     private fun looksValid(type: DisplayPrefs.PrefType, raw: String): Boolean = when (type) {
         DisplayPrefs.PrefType.INT -> raw.trim().toIntOrNull() != null
-        DisplayPrefs.PrefType.FLOAT -> raw.trim().toFloatOrNull() != null
+        DisplayPrefs.PrefType.FLOAT -> FastDouble.parseFloat(raw.trim()) != null
         DisplayPrefs.PrefType.BOOL -> raw.trim().lowercase() in setOf("true", "false", "1", "0")
         DisplayPrefs.PrefType.STR -> true
     }

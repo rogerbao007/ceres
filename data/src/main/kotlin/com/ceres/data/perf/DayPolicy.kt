@@ -1,4 +1,5 @@
 package com.ceres.data.perf
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.MarketMode
 import com.ceres.data.clock.MarketClock
@@ -1106,7 +1107,7 @@ object DayPolicy {
                             rotation = if (!full) emptyList()
                             else c.getOrNull(8)?.split(',')?.filter { it.isNotBlank() && it != "-" } ?: emptyList(),
                             requestsPerFull = if (full) c.getOrNull(9)?.toIntOrNull() ?: 1 else 1,
-                            fastestRefreshSec = if (full) c.getOrNull(10)?.toDoubleOrNull() ?: 0.0 else 0.0,
+                            fastestRefreshSec = if (full) FastDouble.parse(c.getOrNull(10)) ?: 0.0 else 0.0,
                         )
                     }
                     "M" -> { probeMs = c.getOrNull(1)?.toLongOrNull() ?: 0L; notes = c.getOrNull(2)?.split("；")?.filter { it.isNotBlank() } ?: emptyList() }

@@ -3,6 +3,7 @@ package com.ceres.ui.chart
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -10,6 +11,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -24,7 +26,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -141,10 +142,14 @@ fun intradayTicksFor(
  */
 
 private val IntradayTickStyle = TextStyle(fontSize = 9.sp, fontFeatureSettings = "tnum")
+/** A-09：空态提示样式（原先每次 draw 建 `AxisStyle.copy(fontSize = 10.sp)`）。 */
+private val EmptyNoteStyle = AxisStyle.copy(fontSize = 10.sp)
 
 @Composable
 fun IntradayChart(
     points: List<ChartPoint>,
+
+    identityKey: String,
     prevClose: Double,
     upColor: Color,
     downColor: Color,
@@ -187,6 +192,8 @@ fun IntradayChart(
     // 刻度/图例文字每帧都要 measure 一次；默认缓存只有 8 条，一屏十来种数字就冲掉了。
     // 提到 64 条后，同一批标签（价格刻度、MA 值、量值）在缩放拖动时几乎全命中，不再走排版。
     val tm = rememberTextMeasurer(cacheSize = 64)
+    // A-09：绘制期文本布局缓存（同 KLineChart）；随 tm 生命周期持有。
+    val texts = remember(tm) { ChartTextCache(tm) }
     // 「这条序列没有时刻」的日志去抖（只在组合期建一次，draw 里 compareAndSet 语义）
     val loggedNoTime = remember(points) { java.util.concurrent.atomic.AtomicBoolean(false) }
     // 真实行情里偶发 0 价占位点（集合竞价前的空点）或非有限值；它们一旦参与「极值」计算，
@@ -264,10 +271,11 @@ fun IntradayChart(
     val minVisible = min(MIN_INTRADAY_POINTS, total).coerceAtLeast(1)
     // State 对象而非 by 委托：pointerInput(points) 只在 points 换时重启，闭包捕获的普通 Int
     // 会停在首次组合的值，缩放/拖动第二次就不动了
-    val visibleState = remember(pts) {
+    val visibleState = remember(identityKey, market, days) {
+        ChartStateKeyProbe.intradayStateCreates.incrementAndGet()
         mutableIntStateOf((visiblePoints ?: total).coerceIn(minVisible, total.coerceAtLeast(1)))
     }
-    val startState = remember(pts) {
+    val startState = remember(identityKey, market, days) {
         val maxStart = (total - visibleState.intValue).coerceAtLeast(0)
         mutableIntStateOf((maxStart * panFraction.coerceIn(0f, 1f)).roundToInt().coerceIn(0, maxStart))
     }
@@ -275,9 +283,9 @@ fun IntradayChart(
     val maxStart = (total - visible).coerceAtLeast(0)
     val start = startState.intValue.coerceIn(0, maxStart)
     // 十字光标「每跨过一个点」震动用：绘图区的左边界/宽度与上一次命中下标
-    var iLastCrossIdx by remember(pts) { mutableIntStateOf(Int.MIN_VALUE) }
-    var iPlotW by remember(pts) { mutableFloatStateOf(0f) }
-    var iPlotLeft by remember(pts) { mutableFloatStateOf(0f) }
+    var iLastCrossIdx by remember(identityKey, market, days) { mutableIntStateOf(Int.MIN_VALUE) }
+    var iPlotW by remember(identityKey, market, days) { mutableFloatStateOf(0f) }
+    var iPlotLeft by remember(identityKey, market, days) { mutableFloatStateOf(0f) }
     // 每个点在「整幅横轴」上的真实位置（0..1）：日内按交易时段槽位、多日再按天均分。
     // 解析不出时刻（少数源只给纯数字）时为 null，退回按点等分，至少不会画错位置。
     // 量纲跟市场走：A 股/ETF/转债/期货是「手」，港美是「股」（判据见 `Common.kt` 的
@@ -289,26 +297,55 @@ fun IntradayChart(
     }
     val pc = remember { floatArrayOf(0f) }
     // 十字光标：状态只有这一对，手势/预览/绘制都从这里读
-    val crossOn = remember(pts) { mutableStateOf(false) }
-    val crossX = remember(pts) { mutableFloatStateOf(0f) }
-    val crossY = remember(pts) { mutableFloatStateOf(0f) }
+    val crossOn = remember(identityKey, market, days) { mutableStateOf(false) }
+    val crossX = remember(identityKey, market, days) { mutableFloatStateOf(0f) }
+    val crossY = remember(identityKey, market, days) { mutableFloatStateOf(0f) }
     // 初值必须是 0：否则一进页面 alpha 就是 1，十字线和「09:30 昨收」tooltip 会凭空出现
     // （审计 P1：左轴气泡还被左边界切掉一半）。只有长按/拖动才 fadeIn 到 1。
-    val crossFade = remember(pts) { Animatable(0f) }
+    val crossFade = remember(identityKey, market, days) { Animatable(0f) }
     val scope = rememberCoroutineScope()
 
-    val gestureModifier = Modifier.pointerInput(pts) {
-        val canvasW = size.width
+    // ── A-05（ns-b4）：交互态按身份键记住后，数据变化（2s 刷新、点数变多、点数缩短、换市场/换天数）
+    // 不再自动重置状态，必须在这里统一钳制，否则越界的 visible/start 会被画成空图或越界索引。
+    // 闭包读的是「最新」数据形状：用 rememberUpdatedState 包住 total / minVisible，pointerInput 只认身份键。
+    val totalNow = rememberUpdatedState(total)
+    val minVisibleNow = rememberUpdatedState(minVisible)
+    // 身份切换（换票/换周期/换天数）：十字线淡出进度与命中缓存复位
+    LaunchedEffect(identityKey, market, days) {
+        crossFade.snapTo(0f)
+        crossOn.value = false
+        crossX.floatValue = 0f
+        crossY.floatValue = 0f
+        iLastCrossIdx = Int.MIN_VALUE
+        pc[0] = 0f
+    }
+    // 数据缩短 / 窗口参数变化：visibleState、startState、iLastCrossIdx 统一钳回合法区间
+    LaunchedEffect(identityKey, market, days, total) {
+        val tot = totalNow.value.coerceAtLeast(1)
+        val minVis = minVisibleNow.value.coerceIn(1, tot)
+        val vis = visibleState.intValue.coerceIn(minVis, tot)
+        if (visibleState.intValue != vis) visibleState.intValue = vis
+        val maxS = (tot - vis).coerceAtLeast(0)
+        if (startState.intValue !in 0..maxS) startState.intValue = startState.intValue.coerceIn(0, maxS)
+        iLastCrossIdx = Int.MIN_VALUE
+    }
+
+    val gestureModifier = Modifier.pointerInput(identityKey, market, days) {
+        ChartStateKeyProbe.intradayPointerStarts.incrementAndGet()
+        // 画布尺寸在回调里现读（identity 不变时旋转/分屏不会重启 pointerInput）
+        val canvasScope = this
         val px = density
         // 十字光标按 index 判「跨过一个点」（像素判会在同一点上反复震）；
         // 写进 State 对象，组合期的 crossNormalizer 不会读到首次组合的 0
         iPlotLeft = axisWidthLeft * px
-        iPlotW = (canvasW - (axisWidthLeft + axisWidthRight) * px).coerceAtLeast(1f)
+        iPlotW = (canvasScope.size.width - (axisWidthLeft + axisWidthRight) * px).coerceAtLeast(1f)
         chartGestures(
             onPan = { dx ->
-                val vis = visibleState.intValue.coerceAtLeast(2)
-                val maxSt = (total - vis).coerceAtLeast(0)
+                val tot = totalNow.value
+                val vis = visibleState.intValue.coerceIn(minVisibleNow.value, tot.coerceAtLeast(1)).coerceAtLeast(2)
+                val maxSt = (tot - vis).coerceAtLeast(0)
                 val cur = startState.intValue.coerceIn(0, maxSt)
+                val canvasW = canvasScope.size.width.toFloat()
                 val plotW = (canvasW - (axisWidthLeft + axisWidthRight) * px).coerceAtLeast(1f)
                 val slot = plotW / (vis - 1)
                 // 手指向右 = 看更早的点；累计小数位移，慢速拖动也不会被取整吃掉
@@ -322,29 +359,43 @@ fun IntradayChart(
             },
             onZoom = { factor ->
                 if (factor != 1f && factor.isFinite() && factor > 0f) {
-                    val vis = visibleState.intValue
-                    val next = (vis / factor).roundToInt().coerceIn(minVisible, total.coerceAtLeast(1))
+                    val tot = totalNow.value.coerceAtLeast(1)
+                    val vis = visibleState.intValue.coerceIn(1, tot)
+                    val next = (vis / factor).roundToInt().coerceIn(minVisibleNow.value.coerceIn(1, tot), tot)
                     if (next != vis) {
                         // 左端锚定：分时缩放通常是想看某一段的细节，不跳位置
-                        val oldMax = (total - vis).coerceAtLeast(0)
+                        val oldMax = (tot - vis).coerceAtLeast(0)
                         val ratio = if (oldMax > 0) startState.intValue.coerceIn(0, oldMax).toFloat() / oldMax else 0f
                         visibleState.intValue = next
-                        val newMax = (total - next).coerceAtLeast(0)
+                        val newMax = (tot - next).coerceAtLeast(0)
                         startState.intValue = (ratio * newMax).roundToInt().coerceIn(0, newMax)
                     }
                 }
             },
             onDoubleTap = {
-                visibleState.intValue = total
+                val tot = totalNow.value.coerceAtLeast(1)
+                visibleState.intValue = tot
                 startState.intValue = 0
             },
             onCrosshair = { pos ->
-                // 每跨过一个分时点给一次 TICK（index 判，不按像素判）
-                if (pos != null && iPlotW > 0f && visible >= 2) {
-                    val frac = ((pos.x - iPlotLeft) / iPlotW).coerceIn(0f, 1f)
-                    val idx = (frac * (visible - 1)).roundToInt() + start
+                // 每跨过一个分时点给一次 TICK（index 判，不按像素判）。可见窗口从 state 现读：
+                // 旧写法捕获组合期普通 Int（visible/start），pointerInput 不重启时会永远停在旧窗口。
+                val tot = totalNow.value.coerceAtLeast(1)
+                val vis = visibleState.intValue.coerceIn(minVisibleNow.value.coerceIn(1, tot), tot)
+                val maxS = (tot - vis).coerceAtLeast(0)
+                val st = startState.intValue.coerceIn(0, maxS)
+                val canvasW = canvasScope.size.width.toFloat()
+                val plotLeft = axisWidthLeft * px
+                val plotW = (canvasW - (axisWidthLeft + axisWidthRight) * px).coerceAtLeast(1f)
+                iPlotLeft = plotLeft
+                iPlotW = plotW
+                if (pos != null && plotW > 0f && vis >= 2) {
+                    val frac = ((pos.x - plotLeft) / plotW).coerceIn(0f, 1f)
+                    val idx = (frac * (vis - 1)).roundToInt() + st
                     if (idx != iLastCrossIdx) {
                         iLastCrossIdx = idx
+                        ChartStateKeyProbe.lastCrosshairIndex = idx
+                        ChartStateKeyProbe.crosshairEvents.incrementAndGet()
                         com.ceres.ui.data.Haptics.tick()
                     }
                 }
@@ -380,7 +431,7 @@ fun IntradayChart(
             // 画不出来时必须把话**写在画布中间**：原来这行只画了 12dp 贴在左边缘，
             // 实拍 live-us-stock.png 是一整块空白（美股未开盘那条腿没有点），看起来像图坏了。
             val note = "暂无分时数据"
-            val layout = tm.measure(AnnotatedString(note), AxisStyle.copy(fontSize = 10.sp, color = axisColor))
+            val layout = texts.measure(note, texts.tinted(EmptyNoteStyle, axisColor))
             drawText(layout, topLeft = Offset((w - layout.size.width) / 2f, (h - layout.size.height) / 2f))
             return@Canvas
         }
@@ -635,7 +686,7 @@ fun IntradayChart(
             }
             if (showAxis) {
                 drawLabelLeft(
-                    tm, formatVolume(maxVol, volumeUnitOf(volUnit)), axisColor,
+                    texts, formatVolume(maxVol, volumeUnitOf(volUnit)), axisColor,
                     plotRight + 3f * density, clampLabelY(volTop + 5f * density, 11f * density, volTop, volBottom),
                 )
             }
@@ -675,10 +726,7 @@ fun IntradayChart(
                 )
                 val price = lo + (1.0 - cy / mainH) * span
                 val text = formatPriceTick(price, priceDigits)
-                val tl = tm.measure(
-                    AnnotatedString(text),
-                    IntradayTickStyle,
-                )
+                val tl = texts.measure(text, IntradayTickStyle)
                 val bw = tl.size.width + 6f * density
                 val bh = 11f * density
                 val ty = (cy - bh / 2f).coerceIn(0f, mainH - bh)
@@ -698,10 +746,7 @@ fun IntradayChart(
                 val pct = if (basePrice > 0.0) (p - basePrice) / basePrice * 100 else 0.0
                 val line = "${win[idx].time}  ${formatPriceTick(p, priceDigits)}  ${
                     pctText(pct)}"
-                val info = tm.measure(
-                    AnnotatedString(line),
-                    IntradayTickStyle,
-                )
+                val info = texts.measure(line, IntradayTickStyle)
                 val iw = info.size.width + 10f * density
                 val ih = info.size.height + 7f * density
                 // 光标顶到上沿时不要横跨左轴：那一行正好和最高档刻度（如 1479.13）同排，
@@ -726,7 +771,7 @@ fun IntradayChart(
         // 这里在图内左上角写清剔了几个（有才写，没有就一个字不占）。
         if (droppedCount > 0) {
             drawLabelLeft(
-                tm, "已剔除 $droppedCount 点", axisColor.copy(alpha = 0.75f),
+                texts, "已剔除 $droppedCount 点", axisColor.copy(alpha = 0.75f),
                 plotLeft + 4f * density, 11f * density,
             )
         }
@@ -735,8 +780,8 @@ fun IntradayChart(
         if (showAxis) {
             intradayPriceTicks(basePrice, dev, priceDigits).forEach { t ->
                 val cy = clampLabelY(yFor(t.price), 11f * density, 0f, mainH)
-                drawLabelRight(tm, t.priceText, axisColor, plotLeft - 4f * density, cy)
-                drawLabelLeft(tm, t.pctText, axisColor, plotRight + 3f * density, cy)
+                drawLabelRight(texts, t.priceText, axisColor, plotLeft - 4f * density, cy)
+                drawLabelLeft(texts, t.pctText, axisColor, plotRight + 3f * density, cy)
             }
 
             // 时间轴：首标签左对齐、末标签右对齐，中间居中
@@ -754,11 +799,11 @@ fun IntradayChart(
             ticks.forEach { (f, label) ->
                 val x = plotLeft + plotW * f
                 when {
-                    f <= 0.001f -> drawLabelLeft(tm, label, axisColor, plotLeft, axisY)
-                    f >= 0.999f -> drawLabelRight(tm, label, axisColor, plotRight, axisY)
+                    f <= 0.001f -> drawLabelLeft(texts, label, axisColor, plotLeft, axisY)
+                    f >= 0.999f -> drawLabelRight(texts, label, axisColor, plotRight, axisY)
                     else -> {
-                        val lw = labelWidth(tm, label)
-                        drawLabelLeft(tm, label, axisColor, x - lw / 2f, axisY)
+                        val lw = labelWidth(texts, label)
+                        drawLabelLeft(texts, label, axisColor, x - lw / 2f, axisY)
                     }
                 }
             }

@@ -765,6 +765,9 @@ class SwitchableRepository(
     override fun cachedTrends(secid: String, days: Int): List<TrendPoint> =
         runCatching { repoForSecid(secid).cachedTrends(secid, days) }.getOrDefault(emptyList())
 
+    override fun cachedTrendsMemory(secid: String, days: Int): List<TrendPoint> =
+        runCatching { repoForSecid(secid).cachedTrendsMemory(secid, days) }.getOrDefault(emptyList())
+
     override fun cachedBars(secid: String, klt: Int): List<Bar> =
         runCatching { repoForSecid(secid).cachedBars(secid, klt) }.getOrDefault(emptyList())
 
@@ -846,6 +849,14 @@ class SwitchableRepository(
         val mode = modeProvider()
         if (mode != MarketMode.CN) return Result.Err(mode.unsupported("派生量"))
         return repoFor(mode).derivedScan(predicate)
+    }
+
+    override suspend fun derivedRows(
+        secids: List<String>,
+    ): Result<com.ceres.data.localdb.DerivedMatrix.RowsResult> {
+        val mode = modeProvider()
+        if (mode != MarketMode.CN) return Result.Err(mode.unsupported("派生量"))
+        return repoFor(mode).derivedRows(secids)
     }
 
     /**

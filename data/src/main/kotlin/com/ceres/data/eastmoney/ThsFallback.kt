@@ -1,4 +1,5 @@
 package com.ceres.data.eastmoney
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Bar
 import com.ceres.data.Json
@@ -76,16 +77,16 @@ internal object Ths {
             if (rec.isEmpty()) continue
             val p = rec.split(',')
             if (p.size < 7) continue
-            val close = p[4].toDoubleOrNull() ?: continue
+            val close = FastDouble.parse(p[4]) ?: continue
             out.add(
                 Bar(
                     date = p[0].trim(),
-                    open = p[1].toDoubleOrNull() ?: close,
+                    open = FastDouble.parse(p[1]) ?: close,
                     close = close,
-                    high = p[2].toDoubleOrNull() ?: close,
-                    low = p[3].toDoubleOrNull() ?: close,
-                    volume = (p[5].toDoubleOrNull() ?: 0.0) / 100.0,   // 股 -> 手
-                    amount = p[6].toDoubleOrNull() ?: 0.0,
+                    high = FastDouble.parse(p[2]) ?: close,
+                    low = FastDouble.parse(p[3]) ?: close,
+                    volume = (FastDouble.parse(p[5]) ?: 0.0) / 100.0,   // 股 -> 手
+                    amount = FastDouble.parse(p[6]) ?: 0.0,
                     volumeUnit = com.ceres.data.VolumeUnit.HANDS, // B11：A 股/转债/期货这条腿本来就是手
                 )
             )
@@ -105,9 +106,9 @@ internal object Ths {
             if (p.size < 5) continue
             val hm = p[0].trim()
             if (hm.length < 4) continue
-            val price = p[1].toDoubleOrNull() ?: continue
-            val avg = p[3].toDoubleOrNull() ?: price
-            val volShares = p[4].toDoubleOrNull() ?: 0.0
+            val price = FastDouble.parse(p[1]) ?: continue
+            val avg = FastDouble.parse(p[3]) ?: price
+            val volShares = FastDouble.parse(p[4]) ?: 0.0
             out.add(TrendPoint(time = hm.substring(0, 2) + ":" + hm.substring(2, 4), price = price, avg = avg,
                 volume = volShares / 100.0))
         }

@@ -216,7 +216,10 @@ fun WatchlistScreen(
     val cachedIndices = remember(DisplayPrefs.marketMode) {
         state.repo.cachedQuotes(MarketMode.fromKey(DisplayPrefs.marketMode).indices.map { it.secid })
     }
-    val watchIds = state.watchlist.toList()
+    // A-13b：`state.watchlist` 是 SnapshotStateList —— 直接 `.toList()` 每次重组都新建 List，
+    // 让下游 `remember(watchIds)`/`joinToString` 的 key 每次都是新引用。derivedStateOf 只在
+    // 元素真的变化时重算并给出同一个 List 引用（父级无关状态重组时命中缓存、不分配）。
+    val watchIds by androidx.compose.runtime.derivedStateOf { state.watchlist.toList() }
     val cachedQuotes = remember(watchIds) { state.repo.cachedQuotes(watchIds) }
 
     // 实测 A/B（冷缓存各清一次）：三次独立调用 = 3 次 http / 2151ms；一个整包 = 2 次 http / 686ms。
@@ -228,6 +231,7 @@ fun WatchlistScreen(
         secids = watchIds,
         reason = "自选列表",
         refreshSeconds = DisplayPrefs.quoteRefreshSeconds,
+        retainKey = "watch:page:${wlMarket.name}:${watchIds.joinToString(",")}",
     )
     val bundleNow = pageFetch.bundle
     // 指数卡取数也带 error：四个指数卡全空时得说清是「在取」还是「取不到」
@@ -239,6 +243,7 @@ fun WatchlistScreen(
             DisplayPrefs.quoteRefreshSeconds,
             dataset = com.ceres.data.perf.DayPolicy.Dataset.QUOTES,
             market = wlMarket,
+            retainKey = "watch:indices:${wlMarket.name}",
         ) {
             if (idxFromBundle != null) com.ceres.data.Result.Ok(idxFromBundle) else state.repo.indices()
         }
@@ -258,6 +263,7 @@ fun WatchlistScreen(
             DisplayPrefs.quoteRefreshSeconds,
             dataset = com.ceres.data.perf.DayPolicy.Dataset.QUOTES,
             market = wlMarket,
+            retainKey = "watch:quotes:${wlMarket.name}:${watchIds.joinToString(",")}",
         ) {
             if (quotesFromBundle != null) {
                 com.ceres.data.Result.Ok(
@@ -303,19 +309,20 @@ fun WatchlistScreen(
             market = wlMarket,
             // 同行情页：涨跌家数按榜单档轮询（15s），不跟报价的 3s（2026-12-05 修）。
             dataset = com.ceres.data.perf.DayPolicy.Dataset.RANK,
+            retainKey = "watch:breadth:${wlMarket.name}",
         ) {
             if (breadthFromBundle != null) com.ceres.data.Result.Ok(breadthFromBundle) else state.repo.breadth()
         }
     val breadth = breadthFromBundle ?: breadthFetched
     // 自选行的 sparkline：统一走 `rememberSparkSeries`（见 SparkFeed.kt，唯一实现）。
     // 首帧用磁盘/内存分时种子先画，网络按「缺口补齐 / 回前台·换时段整体补刷 / 常态轮转」刷新。
-    val sparks = rememberSparkSeries(state.repo, quotes.map { it.secid }, wlMarket, retryTick)
+    val sparks = rememberSparkSeries(state.repo, quotes.map { it.secid }, wlMarket, retryTick, retainKey = "watch:spark:${wlMarket.name}")
     val sparkStaleMap: Map<String, String> = remember(sparks) {
         buildMap { for ((sid, s) in sparks) s.staleFrom?.let { put(sid, it) } }
     }
 
     // 指数卡也走同一个入口（分时 → 60分 → 日线 → 美股指数 四档降级都在 sparkSeriesDetail 里）
-    val indexSparks = rememberSparkSeries(state.repo, indices.map { it.secid }, wlMarket, retryTick)
+    val indexSparks = rememberSparkSeries(state.repo, indices.map { it.secid }, wlMarket, retryTick, retainKey = "watch:indexSpark:${wlMarket.name}")
 
     val mode = MarketMode.fromKey(state.market)
     val filterOptions = filtersFor(mode)
@@ -340,6 +347,7 @@ fun WatchlistScreen(
         emptyList(),
         DisplayPrefs.quoteRefreshSeconds,
         market = wlMarket,
+        retainKey = "watch:globalFutures:${wlMarket.name}:$showGlobal",
     ) {
         if (showGlobal) futuresRepo.globalFutures() else Result.Ok(emptyList())
     }

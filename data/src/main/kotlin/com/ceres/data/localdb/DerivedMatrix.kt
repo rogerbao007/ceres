@@ -44,6 +44,20 @@ import kotlinx.coroutines.ensureActive
  */
 object DerivedMatrix {
 
+    /** B2 探针计数：全表 scan 次数 / readRows（readMatrix 路径）次数。生产只增不减，探针可重置。 */
+    @Volatile
+    var scanCallsForProbe: Int = 0
+        private set
+
+    @Volatile
+    var readRowsCallsForProbe: Int = 0
+        private set
+
+    fun resetProbeCounters() {
+        scanCallsForProbe = 0
+        readRowsCallsForProbe = 0
+    }
+
     /**
      * 落盘格式版本。**加列必须 +1**（2026-12-05 修）。
      *
@@ -185,13 +199,58 @@ object DerivedMatrix {
         return out
     }
 
-    /** 一行指标。缺失字段为 `null`（**不是 0**）。 */
-    data class Row(
+    /**
+     * 一行指标。缺失字段以 `NaN` 存在 `values` 数组里，对外仍返回 `null`
+     * （**不是 0**）。数组按 [Col.ALL] 的 ordinal 定长存储，避免每行
+     * `HashMap<Node>` + 装箱 `Double` 的堆开销（5578 行约省 8MB）。
+     */
+    class Row(
         val secid: String,
-        val values: Map<Col, Double?>,
+        internal val values: DoubleArray,
     ) {
-        operator fun get(c: Col): Double? = values[c]
-        fun missingCols(): List<Col> = Col.ALL.filter { values[it] == null }
+        operator fun get(c: Col): Double? {
+            val v = values[c.ordinal]
+            return if (v.isNaN()) null else v
+        }
+
+        fun missingCols(): List<Col> = Col.ALL.filter { values[it.ordinal].isNaN() }
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is Row) return false
+            if (secid != other.secid) return false
+            if (values.size != other.values.size) return false
+            for (i in values.indices) {
+                val a = values[i]
+                val b = other.values[i]
+                if (a.isNaN() || b.isNaN()) {
+                    if (a.isNaN() != b.isNaN()) return false
+                } else if (a.toRawBits() != b.toRawBits()) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        override fun hashCode(): Int {
+            var h = secid.hashCode()
+            for (v in values) {
+                val bits = if (v.isNaN()) Double.NaN.toRawBits() else v.toRawBits()
+                h = 31 * h + bits.hashCode()
+            }
+            return h
+        }
+
+        companion object {
+            /** 从稀疏列映射构造一行；未出现的列与 null 都存为 NaN（缺失）。 */
+            fun of(secid: String, map: Map<Col, Double?>): Row {
+                val arr = DoubleArray(Col.ALL.size) { Double.NaN }
+                for ((c, v) in map) {
+                    arr[c.ordinal] = if (v == null || v.isNaN()) Double.NaN else v
+                }
+                return Row(secid, arr)
+            }
+        }
     }
 
     /** 一次构建的结果（给探针/体检行用的自述）。 */
@@ -335,13 +394,80 @@ object DerivedMatrix {
      *
      * 只返回请求的代码：`codes` 里库中没有的行**不会出现在结果里**（调用方据此判定"未参与"）。
      */
-    fun readMatrix(db: LocalDb, codes: List<String>): Result<Map<String, Row>> {
+    /** B7：`readRows` 的结果——请求码的只读视图 + 全表行数/水位（不拷贝 Row）。 */
+    data class RowsResult(
+        val rows: Map<String, Row>,
+        val scanned: Int,
+        val asOfDay: Int,
+    )
+
+    /**
+     * 只读子集视图：`get` 查既有 `loaded.rows`，**不新建 HashMap、不拷贝 Row**。
+     * 保留旧 `readMatrix` 语义：只返回请求的代码；库中没有的码不出现（取到 size=0）。
+     */
+    private class RowsView(
+        private val source: Map<String, Row>,
+        codes: List<String>,
+    ) : Map<String, Row> {
+        private val requested: Set<String> = if (codes.isEmpty()) emptySet() else LinkedHashSet(codes)
+        private val matched: Int by lazy { requested.count { source.containsKey(it) } }
+        override val size: Int get() = matched
+        override fun isEmpty(): Boolean = size == 0
+        override fun containsKey(key: String): Boolean = key in requested && source.containsKey(key)
+        override fun containsValue(value: Row): Boolean = requested.any { source[it] == value }
+        override fun get(key: String): Row? = if (key in requested) source[key] else null
+        override val keys: Set<String>
+            get() = requested.filterTo(LinkedHashSet()) { source.containsKey(it) }
+        override val values: Collection<Row>
+            get() = requested.mapNotNull { source[it] }
+        override val entries: Set<Map.Entry<String, Row>>
+            get() = object : kotlin.collections.AbstractSet<Map.Entry<String, Row>>() {
+                override val size: Int get() = matched
+                override fun iterator(): Iterator<Map.Entry<String, Row>> = object : Iterator<Map.Entry<String, Row>> {
+                    private val it = requested.iterator()
+                    private var next: Map.Entry<String, Row>? = null
+                    private fun advance() {
+                        while (it.hasNext()) {
+                            val c = it.next()
+                            val r = source[c]
+                            if (r != null) {
+                                next = java.util.AbstractMap.SimpleImmutableEntry(c, r)
+                                return
+                            }
+                        }
+                        next = null
+                    }
+                    override fun hasNext(): Boolean {
+                        if (next == null) advance()
+                        return next != null
+                    }
+                    override fun next(): Map.Entry<String, Row> {
+                        if (next == null) advance()
+                        val e = next ?: throw NoSuchElementException()
+                        next = null
+                        return e
+                    }
+                }
+            }
+    }
+
+    /**
+     * B7：按 secid 读矩阵行（O(请求码数)，不扫全表）。返回只读视图 + 矩阵总行数/水位。
+     * 量化面板粗筛与打分共用这一次读取，不再每页两次 `scan`。
+     */
+    fun readRows(db: LocalDb, codes: List<String>): Result<RowsResult> {
+        readRowsCallsForProbe++
         val loaded = ensureLoaded(db) ?: return Result.Err(problemOf(db))
         val day = loaded.asOf
-        val map = HashMap<String, Row>(codes.size * 2)
-        for (c in codes) loaded.rows[c]?.let { map[c] = it }
         if (day <= 0) return Result.Err("矩阵水位异常")
-        return Result.Ok(map)
+        return Result.Ok(RowsResult(RowsView(loaded.rows, codes), loaded.list.size, day))
+    }
+
+    fun readMatrix(db: LocalDb, codes: List<String>): Result<Map<String, Row>> {
+        return when (val r = readRows(db, codes)) {
+            is Result.Ok -> Result.Ok(r.value.rows)
+            is Result.Err -> r
+        }
     }
 
     /** 扫描结果：命中列表 + 每只缺了哪些列（缺失是**信息**，不是失败）。 */
@@ -356,6 +482,7 @@ object DerivedMatrix {
 
 
     fun scan(db: LocalDb, predicate: (String, Row) -> Boolean): Result<ScanResult> {
+        scanCallsForProbe++
         val startedAt = System.currentTimeMillis()
         val loaded = ensureLoaded(db) ?: return Result.Err(problemOf(db))
         val day = loaded.asOf
@@ -628,7 +755,7 @@ object DerivedMatrix {
             // 内核换手列恒 NaN（ocl_bridge.c 不算换手，无股本入参），这里用与 CPU 同一函数补
             vals[Col.TURNOVER5] = turnover5Of(cands[i].bars, floatShares[cands[i].secid])
             vals[Col.REL_STRENGTH_60] = null // 由 withRelativeStrength 批量回填
-            result[i] = Row(cands[i].secid, vals)
+            result[i] = Row.of(cands[i].secid, vals)
         }
         for (i in cpuOnly) result[i] = computeRow(cands[i].secid, cands[i].bars, cands[i].raw, cands[i].series, floatShares)
 
@@ -879,7 +1006,7 @@ object DerivedMatrix {
         // 所以这里先留 null（见 resolveRelativeStrength）。
         vals[Col.REL_STRENGTH_60] = null
 
-        return Row(secid, vals)
+        return Row.of(secid, vals)
     }
 
     /**
@@ -923,7 +1050,8 @@ object DerivedMatrix {
      * 用中位数当代理是**诚实的选择**，代价是它变成"相对这批票的中位表现"，
      * 所以 `Col.REL_STRENGTH_60` 的 label 与界面提示都必须说清基准是什么。
      *
-     * `Row.values` 是不可变 Map，所以这里是**返回新列表**而不是就地改。
+     * `Row.values` 是定长 DoubleArray（内部仍按不可变使用），所以这里是
+     * **返回新列表**而不是就地改。
      */
     private fun withRelativeStrength(rows: List<Row>): List<Row> {
         val ret60 = rows.mapNotNull { it[Col.RET60] }.sorted()
@@ -933,8 +1061,8 @@ object DerivedMatrix {
         return rows.map { r ->
             val v = r[Col.RET60]
             if (v == null) r else {
-                val copy = HashMap(r.values)
-                copy[Col.REL_STRENGTH_60] = v - median
+                val copy = r.values.copyOf()
+                copy[Col.REL_STRENGTH_60.ordinal] = v - median
                 Row(r.secid, copy)
             }
         }
@@ -1066,13 +1194,13 @@ object DerivedMatrix {
         val rows = ArrayList<Row>(n)
         for (i in 0 until n) {
             val (code, market) = codes[i]!!
-            val m = LinkedHashMap<Col, Double?>(cols)
-            for ((ci, c) in Col.ALL.withIndex()) {
+            val arr = DoubleArray(cols)
+            for (ci in 0 until cols) {
                 // v6 起只接受同版本同列数（decode 已校验 cols == Col.ALL.size），不再补 null。
                 val f = colVals[ci][i]
-                m[c] = if (f.isNaN()) null else f.toDouble()
+                arr[ci] = if (f.isNaN()) Double.NaN else f.toDouble()
             }
-            rows.add(Row("$market.$code", m))
+            rows.add(Row("$market.$code", arr))
         }
         return Decoded(asOfDay, rows, cols, counts)
     }

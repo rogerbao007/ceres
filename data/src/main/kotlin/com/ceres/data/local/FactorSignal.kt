@@ -1,4 +1,5 @@
 package com.ceres.data.local
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.baostock.BaostockClient
 import com.ceres.data.baostock.BaostockFactors
@@ -108,9 +109,9 @@ object FactorSignal {
             if (c.size < 4) return@mapNotNull null
             BaostockFactors.Entry(
                 code = c[0], dividOperateDate = c[1],
-                foreFactor = c[2].toDoubleOrNull() ?: 0.0,
-                backFactor = c[3].toDoubleOrNull() ?: 0.0,
-                factor = c.getOrNull(4)?.toDoubleOrNull() ?: 0.0,
+                foreFactor = FastDouble.parse(c[2]) ?: 0.0,
+                backFactor = FastDouble.parse(c[3]) ?: 0.0,
+                factor = FastDouble.parse(c.getOrNull(4)) ?: 0.0,
             )
         }
         mem[secid] = Cached(entries, at)

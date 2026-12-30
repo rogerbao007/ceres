@@ -563,6 +563,12 @@ class GlobalRepository(
     override suspend fun derivedRebuild(): Result<String> =
         Result.Err(mode.unsupported("派生量矩阵重建"))
 
+    /** B7：派生量矩阵按 secid 读行同样只由 A 股本地日线库提供（与 derivedStatus 同一口径）。 */
+    override suspend fun derivedRows(
+        secids: List<String>,
+    ): Result<com.ceres.data.localdb.DerivedMatrix.RowsResult> =
+        Result.Err(mode.unsupported("派生量矩阵"))
+
     private fun unsupportedReason(part: com.ceres.data.BundlePart): String = when (part) {
         com.ceres.data.BundlePart.BREADTH -> mode.unsupported("涨跌家数")
         com.ceres.data.BundlePart.BOARDS -> mode.unsupported("板块")
@@ -2769,6 +2775,9 @@ class GlobalRepository(
 
     override fun cachedTrends(secid: String, days: Int): List<TrendPoint> =
         cache.local?.cachedTrends(secid, days) ?: emptyList()
+
+    override fun cachedTrendsMemory(secid: String, days: Int): List<TrendPoint> =
+        cache.local?.cachedTrendsMemory(secid, days) ?: emptyList()
 
     override fun cachedBars(secid: String, klt: Int): List<Bar> = cache.local?.cachedBars(secid, klt) ?: emptyList()
 

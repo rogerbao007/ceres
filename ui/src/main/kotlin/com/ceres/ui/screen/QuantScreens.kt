@@ -48,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.ceres.data.ScreenHit
+import com.ceres.data.units.FastDouble
 import com.ceres.ui.component.rememberData
 import com.ceres.ui.component.rememberDataState
 import com.ceres.data.Result
@@ -2724,7 +2725,7 @@ object MyStrategies {
     private fun decode(line: String): Item? {
         val f = line.split('|')
         if (f.size != 4) return null
-        val nums = f[3].split(',').mapNotNull { it.toFloatOrNull() }
+        val nums = f[3].split(',').mapNotNull { FastDouble.parseFloat(it) }
         if (nums.size != 9) return null
         val mode = QuantMode.of(f[1]) ?: return null
         val sort = SortKey.entries.firstOrNull { it.name == f[2] } ?: SortKey.PCT_DESC

@@ -1,4 +1,5 @@
 package com.ceres.data.fund
+import com.ceres.data.units.FastDouble
 
 /**
  * 基金分红页（`https://fundf10.eastmoney.com/fhsp_<code>.html`）解析。
@@ -40,7 +41,7 @@ object FundDividendPage {
                 recordDate = m.groupValues[2],
                 exDate = m.groupValues[3],
                 planText = plan,
-                cashPer10 = AMOUNT.find(plan)?.groupValues?.get(1)?.toDoubleOrNull(),
+                cashPer10 = FastDouble.parse(AMOUNT.find(plan)?.groupValues?.get(1)),
                 payDate = m.groupValues[5],
             )
         }.toList()

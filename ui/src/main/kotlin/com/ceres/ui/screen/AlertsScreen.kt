@@ -69,6 +69,7 @@ import com.ceres.data.SearchHit
 import com.ceres.data.MarketMode
 import com.ceres.data.SearchScope
 import com.ceres.data.status.SecurityStatusStore
+import com.ceres.data.units.FastDouble
 import com.ceres.ui.data.AlertCheck
 import com.ceres.ui.data.SearchPipeline
 import com.ceres.ui.Markets
@@ -820,7 +821,7 @@ internal fun AlertEditor(
     var edited by remember { mutableStateOf(false) }
     // 改过时进来的新标的先停在确认条上（不叠第二个 Dialog：两层窗口抢焦点/返回键时序都不可靠）。
     var confirmTarget by remember { mutableStateOf<EditorSeed?>(null) }
-    val threshold = thresholdText.toDoubleOrNull()
+    val threshold = FastDouble.parse(thresholdText)
     val resolved: Pair<String, String>? =
         picked?.let { it.secid to it.name } ?: resolveSecid(code, byId)
     // 编辑中换标的（通知栏点了另一条预警 / 个股页再点一次「预警」）。

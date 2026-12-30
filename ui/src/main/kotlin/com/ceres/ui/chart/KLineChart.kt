@@ -32,9 +32,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.drawText
@@ -152,6 +150,8 @@ internal fun packReusable(cachedIdentity: String?, identity: String, cachedRows:
 @Composable
 fun KLineChart(
     bars: List<Bar>,
+
+    identityKey: String,
     overlay: OverlayMode,
     sub: SubIndicator,
     upColor: Color,
@@ -223,6 +223,7 @@ fun KLineChart(
     onPickDrawing: ((Drawing?) -> Unit)? = null,
 ) {
     // DPI 自适应：屏幕密度只影响「结构尺寸」（主图/量柱/副图/日期轴的 dp），不会碰字号。
+    ChartLegendProbe.recompositions.incrementAndGet()
     val osScale = LocalOsScale.current
     val mainH = mainPaneHeight ?: (MainPaneHeight * osScale)
     val volH = volPaneHeight ?: (VolPaneHeight * osScale)
@@ -232,6 +233,8 @@ fun KLineChart(
     // 刻度/图例文字每帧都要 measure 一次；默认缓存只有 8 条，一屏十来种数字就冲掉了。
     // 提到 64 条后，同一批标签（价格刻度、MA 值、量值）在缩放拖动时几乎全命中，不再走排版。
     val tm = rememberTextMeasurer(cacheSize = 64)
+    // A-09：绘制期文本布局缓存（见 ChartStyle.kt ChartTextCache）；随 tm 生命周期持有。
+    val texts = remember(tm) { ChartTextCache(tm) }
     // 折线 Path 池：拖动时每帧重建 6~12 条折线，复用 Path 让每帧分配归零（见 PathPool 注释）
     val pathPool = remember { PathPool(16) }
     // ── 指标包：MA/BOLL/MACD/KDJ/RSI/DMI/ATR/CCI/WR/OBV/VOL 一次算完，搬到 os-compute
@@ -301,22 +304,32 @@ fun KLineChart(
     val tdPoints: List<TdPoint> = remember(bars) { tdSequential(bars) }
     // 浅色主题下线色必须压深（原色在浅底只有 1.6~1.8:1，等于没画）；深色主题原样。
     val gridLightNow = chartGridLight(gridColor)
-    val tones = toneColors.ifEmpty { listOf(axisColor, axisColor, axisColor) }
-        .map { chartLineInk(it, gridLightNow) }
-    val ma60Ink = ma60Color?.let { chartLineInk(it, gridLightNow) }
+    // A-07：tones / ma60Ink 原来每次重组都重新 `ifEmpty` + `.map` + 建 list（4 个 Color 混墨），
+    // 而它们的输入只有下面这几个键。toneColors 由调用方 remember 后同实例（引用相等即命中）；
+    // gridLightNow / axisColor 是色值，变了才重算。空表兜底用 axisColor，所以也必须算进键。
+    val tones = remember(toneColors, gridLightNow, axisColor) {
+        ChartLegendProbe.tonesBuilds.incrementAndGet()
+        toneColors.ifEmpty { listOf(axisColor, axisColor, axisColor) }.map { chartLineInk(it, gridLightNow) }
+    }
+    val ma60Ink = remember(ma60Color, gridLightNow) {
+        ChartLegendProbe.ma60InkBuilds.incrementAndGet()
+        ma60Color?.let { chartLineInk(it, gridLightNow) }
+    }
 
     // ── 可见窗口：手势只动这两个整数
     val barCount = bars.size
     // 拖动的未取整余量放在普通数组里：它每帧都变，用 snapshot state 会白触发重组
-    val panCarry = remember { floatArrayOf(0f) }
+    val panCarry = remember(identityKey, secid, klt) { floatArrayOf(0f) }
     val minVisible = min(MIN_VISIBLE_BARS, barCount).coerceAtLeast(1)
     // 用 State 对象而不是 by 委托的局部变量：手势里读的必须是「此刻」的值。
     // pointerInput(bars) 只在 bars 换了时才重启，闭包里捕获的普通 Int 会一直停在首次组合的值，
     // 结果就是第一次缩放/拖动之后位置卡住不动。
-    val visibleState = remember(bars) {
+    // A-05：交互态按身份键记住（不再 remember(bars)）——2s 轮询换一份同身份 bars 不重置窗口
+    val visibleState = remember(identityKey, secid, klt) {
+        ChartStateKeyProbe.klineStateCreates.incrementAndGet()
         mutableIntStateOf((visibleBars ?: DEFAULT_VISIBLE_BARS).coerceIn(minVisible, barCount.coerceAtLeast(1)))
     }
-    val offsetState = remember(bars) {
+    val offsetState = remember(identityKey, secid, klt) {
         val maxOff = (barCount - visibleState.intValue).coerceAtLeast(0)
         mutableIntStateOf((maxOff * panFraction.coerceIn(0f, 1f)).roundToInt().coerceIn(0, maxOff))
     }
@@ -324,7 +337,7 @@ fun KLineChart(
     val hasMoreNow = rememberUpdatedState(hasMore)
     val loadingNow = rememberUpdatedState(loadingMore)
     val requestMoreNow = rememberUpdatedState(onRequestMore)
-    val visible = visibleState.intValue
+    val visible = visibleState.intValue.coerceIn(minVisible, barCount.coerceAtLeast(1))
     val maxOffset = (barCount - visible).coerceAtLeast(0)
     val off = offsetState.intValue.coerceIn(0, maxOffset)
     val end = barCount - off
@@ -343,73 +356,104 @@ fun KLineChart(
         LaunchedEffect(start, end) { onWindow(start, end) }
     }
 
+    // A-07：三段图例原来每次重组都新建 3 个 ArrayList、对每个值重跑 numOrDash / fmtValue / formatVolume
+    // 并重新拼字符串——而同一根 K 线（同一 pack、同一可见窗口末根 lastIdx、同一 overlay/sub/颜色）下
+    // 这些字符串一个字符都不会变。改后各自 remember，键 = 能改变「文案或颜色」的全部输入：
+    //   主图：overlay、lastIdx（窗口平移/缩放/翻页/新 bar 才变）、tones（色）、ma60Ink、axisColor、
+    //         upColor/downColor（九转用）、maPack/bollPack（同 pack 同实例 → 引用相等零开销；
+    //         换 pack 才逐元素比）、showTd、tdPoints（九转序列）。
+    // 注意键只放「读到的」：不是包一层 remember(pack) 了事（pack 是 data class，替换后等内容比大 list）。
     // ── 图例 1：主图叠加数值（取可见窗口最后一根）
-    val mainLegend = ArrayList<Pair<String, Color>>()
-    when (overlay) {
-        OverlayMode.MA -> {
-            val items = listOf("MA5" to maPack.ma5, "MA10" to maPack.ma10, "MA20" to maPack.ma20, "MA60" to maPack.ma60)
-            val colors = listOf(tones[0], tones[1], tones[2], ma60Ink ?: tones[2])
-            items.forEachIndexed { i, (name, series) ->
-                mainLegend.add("$name ${numOrDash(series.getOrNull(lastIdx))}" to colors[i])
+    val mainLegend = remember(
+        overlay, lastIdx, tones, ma60Ink, axisColor, upColor, downColor,
+        maPack, bollPack, showTd, tdPoints,
+    ) {
+        ChartLegendProbe.mainLegendBuilds.incrementAndGet()
+        val out = ArrayList<Pair<String, Color>>()
+        when (overlay) {
+            OverlayMode.MA -> {
+                val items = listOf("MA5" to maPack.ma5, "MA10" to maPack.ma10, "MA20" to maPack.ma20, "MA60" to maPack.ma60)
+                val colors = listOf(tones[0], tones[1], tones[2], ma60Ink ?: tones[2])
+                items.forEachIndexed { i, (name, series) ->
+                    out.add("$name ${numOrDash(series.getOrNull(lastIdx))}" to colors[i])
+                }
             }
+            OverlayMode.BOLL -> {
+                out.add("BOLL(20,2)" to axisColor)
+                out.add("上 ${numOrDash(bollPack.upper.getOrNull(lastIdx))}" to tones[0])
+                out.add("中 ${numOrDash(bollPack.mid.getOrNull(lastIdx))}" to tones[1])
+                out.add("下 ${numOrDash(bollPack.lower.getOrNull(lastIdx))}" to tones[0])
+            }
+            OverlayMode.NONE -> out.add("主图无叠加" to axisColor)
         }
-        OverlayMode.BOLL -> {
-            mainLegend.add("BOLL(20,2)" to axisColor)
-            mainLegend.add("上 ${numOrDash(bollPack.upper.getOrNull(lastIdx))}" to tones[0])
-            mainLegend.add("中 ${numOrDash(bollPack.mid.getOrNull(lastIdx))}" to tones[1])
-            mainLegend.add("下 ${numOrDash(bollPack.lower.getOrNull(lastIdx))}" to tones[0])
+        if (showTd) {
+            val hit = tdPoints.lastOrNull { it.index <= lastIdx }
+            if (hit != null && hit.count >= 9) out.add(if (hit.up) "九转 上升9" to downColor else "九转 下降9" to upColor)
         }
-        OverlayMode.NONE -> mainLegend.add("主图无叠加" to axisColor)
-    }
-    if (showTd) {
-        val hit = tdPoints.lastOrNull { it.index <= lastIdx }
-        if (hit != null && hit.count >= 9) mainLegend.add(if (hit.up) "九转 上升9" to downColor else "九转 下降9" to upColor)
+        out
     }
 
-    // ── 图例 2：副图数值
-    val subLegend = ArrayList<Pair<String, Color>>()
-    if (pane.lines.none { it.name == pane.title }) subLegend.add(pane.title to axisColor)
-    pane.lines.forEach { line ->
-        val v = line.values.getOrNull(lastIdx)
-        val color = when {
-            line.histByCandle -> if (lastBar != null && lastBar.close >= lastBar.open) upColor else downColor
-            line.hist -> when {
-                v == null -> axisColor
-                v >= 0 -> upColor
-                else -> downColor
+    // ── 图例 2：副图数值（键：pane、lastIdx、色、lastBar（histByCandle 的涨跌）、numberFull）
+    val subLegend = remember(pane, lastIdx, tones, axisColor, upColor, downColor, lastBar, numberFull) {
+        ChartLegendProbe.subLegendBuilds.incrementAndGet()
+        val out = ArrayList<Pair<String, Color>>()
+        if (pane.lines.none { it.name == pane.title }) out.add(pane.title to axisColor)
+        pane.lines.forEach { line ->
+            val v = line.values.getOrNull(lastIdx)
+            val color = when {
+                line.histByCandle -> if (lastBar != null && lastBar.close >= lastBar.open) upColor else downColor
+                line.hist -> when {
+                    v == null -> axisColor
+                    v >= 0 -> upColor
+                    else -> downColor
+                }
+                else -> tones[line.tone % tones.size]
             }
-            else -> tones[line.tone % tones.size]
+            // 取可见窗口末根的值：lastText() 是整个序列的最后一根，缩放平移后会和画面里的线对不上
+            out.add("${line.name} ${fmtValue(v, numberFull)}" to color)
         }
-        // 取可见窗口末根的值：lastText() 是整个序列的最后一根，缩放平移后会和画面里的线对不上
-        subLegend.add("${line.name} ${fmtValue(v, numberFull)}" to color)
+        out
     }
 
     // ── 图例 3：成交量（常驻层，涨跌色 + MA5/MA10）
+    // 键：vol（同 pack 同实例）、lastIdx、volumeUnit、lastVolColor（涨跌色）、tones。
     val volUnitEnum = volumeUnitOf(volumeUnit)
     val lastVolColor = when {
         lastBar == null -> axisColor
         lastBar.close >= lastBar.open -> upColor
         else -> downColor
     }
-    val volLegend = listOf(
-        "VOL ${vol.vol.getOrNull(lastIdx)?.let { formatVolume(it, volUnitEnum) }?.ifEmpty { "--" } ?: "--"}" to lastVolColor,
-        "MA5 ${vol.ma5.getOrNull(lastIdx)?.let { formatVolume(it, volUnitEnum) } ?: "--"}" to tones[0],
-        "MA10 ${vol.ma10.getOrNull(lastIdx)?.let { formatVolume(it, volUnitEnum) } ?: "--"}" to tones[1],
-    )
+    val volLegend = remember(vol, lastIdx, volUnitEnum, lastVolColor, tones) {
+        ChartLegendProbe.volLegendBuilds.incrementAndGet()
+        listOf(
+            "VOL ${vol.vol.getOrNull(lastIdx)?.let { formatVolume(it, volUnitEnum) }?.ifEmpty { "--" } ?: "--"}" to lastVolColor,
+            "MA5 ${vol.ma5.getOrNull(lastIdx)?.let { formatVolume(it, volUnitEnum) } ?: "--"}" to tones[0],
+            "MA10 ${vol.ma10.getOrNull(lastIdx)?.let { formatVolume(it, volUnitEnum) } ?: "--"}" to tones[1],
+        )
+    }
 
     // 主图当前的纵轴范围（nLo, nHi, plotH），由 drawMainPane 每帧写入：
     // 落点换算必须与绘制用**同一套**映射，否则手指点 1480 会画到 1483 上。
-    val mainAxis = remember(bars) { floatArrayOf(0f, 1f, 1f) }
+    val mainAxis = remember(identityKey, secid, klt) { floatArrayOf(0f, 1f, 1f) }
 
     // ── 十字光标：只有这一对 state，手势/预览/绘制都从这里读，避免三条路径各写一遍
-    val crossOn = remember(bars) { mutableStateOf(false) }
-    val crossX = remember(bars) { mutableFloatStateOf(0f) }
-    val crossY = remember(bars) { mutableFloatStateOf(0f) }
+    val crossOn = remember(identityKey, secid, klt) { mutableStateOf(false) }
+    val crossX = remember(identityKey, secid, klt) { mutableFloatStateOf(0f) }
+    val crossY = remember(identityKey, secid, klt) { mutableFloatStateOf(0f) }
     // 抬手后 1.2s 淡出：先关 on 让 alpha 落下去，再清位置
     // 初值 0：一进页面不该有十字光标（审计 P1）。预览想看就用 previewCrosshairIndex 钉住。
-    val crossFade = remember(bars) { Animatable(0f) }
+    val crossFade = remember(identityKey, secid, klt) { Animatable(0f) }
     val scope = rememberCoroutineScope()
-    val crossAlpha = if (previewCrosshairIndex != null) 1f else crossFade.value
+    // ── A-05（ns-b4）：pointerInput 只认身份键 → 闭包必须读「最新」数据形状与窗口状态。
+    // 可见窗口对象本身按身份键 remember（实例稳定），可以直接读 `.intValue`；
+    // 而 bars / barCount / minVisible 随数据变（翻页追加、刷新缩短、切回来根数不同），用 rememberUpdatedState。
+    val barsNow = rememberUpdatedState(bars)
+    val barCountNow = rememberUpdatedState(barCount)
+    val minVisibleNow = rememberUpdatedState(minVisible)
+    // A-07：十字淡出透明度原先在**组合期**读 `crossFade.value` → 抬手后 1.2s 的淡出动画每帧都把
+    // 整段 KLineChart 重组一遍（三段图例重算 + 三个 Canvas draw 失效）。现在只在各自的 Canvas
+    // 绘制 lambda 里读（DrawScope 读快照状态只失效 draw，不触发重组）：下面三处
+    // `crossAlpha = if (previewCrosshairIndex != null) 1f else crossFade.value`。
     val legendPx = with(LocalDensity.current) { 14.dp.toPx() }
     // 手势的 pos.y 是**整个 Column** 的坐标（图例行在画布之上），而价格映射用的是画布高度 plotH。
     // 不扣掉图例高度，长按/点选算出来的价格会整体偏低一个图例行（14dp ≈ 42px@3x）。
@@ -421,8 +465,27 @@ fun KLineChart(
     // 只在 bars 变化时重建，直接捕获布尔会一直卡在首次组合的值。
     // 十字光标每跨过一根 K 线给一次 TICK（按 index 判，不按像素判）：
     // 像素判会在同一根柱子里因为手指微动反复震，档位会变成噪音。
-    var lastCrossIdx by remember(bars) { mutableIntStateOf(Int.MIN_VALUE) }
-    var plotWPx by remember(bars) { mutableFloatStateOf(0f) }
+    var lastCrossIdx by remember(identityKey, secid, klt) { mutableIntStateOf(Int.MIN_VALUE) }
+    var plotWPx by remember(identityKey, secid, klt) { mutableFloatStateOf(0f) }
+    // 身份切换：十字线淡出进度、命中缓存、拖动余量复位
+    LaunchedEffect(identityKey, secid, klt) {
+        crossFade.snapTo(0f)
+        crossOn.value = false
+        crossX.floatValue = 0f
+        crossY.floatValue = 0f
+        lastCrossIdx = Int.MIN_VALUE
+        panCarry[0] = 0f
+    }
+    // 数据缩短 / 窗口参数变化：visibleState、offsetState、lastCrossIdx 统一钳回合法区间
+    LaunchedEffect(identityKey, secid, klt, barCount, minVisible) {
+        val bc = barCountNow.value.coerceAtLeast(1)
+        val minVis = minVisibleNow.value.coerceIn(1, bc)
+        val vis = visibleState.intValue.coerceIn(minVis, bc)
+        if (visibleState.intValue != vis) visibleState.intValue = vis
+        val maxOff = (bc - vis).coerceAtLeast(0)
+        if (offsetState.intValue !in 0..maxOff) offsetState.intValue = offsetState.intValue.coerceIn(0, maxOff)
+        lastCrossIdx = Int.MIN_VALUE
+    }
     val crossHandler: ((Offset?) -> Unit)? = if (!crosshairEnabled) null else { pos ->
         if (pos == null) {
             // 抬手：不立刻消失，1.2s 后淡出（同花顺是抬手就留着，这里给个明确的收尾）
@@ -438,11 +501,19 @@ fun KLineChart(
             crossOn.value = true
             crossX.floatValue = pos.x
             crossY.floatValue = pos.y - legendPx
-            val vis = visible.coerceAtLeast(1)
+            // 从 state 现读当前窗口（组合期的 visible/start 会被长按协程启动时捕获而过期：
+            // 拖动/缩短数据后窗口已变，读过期的 start 会把下标算到 216 这种越界值）
+            val bcNow = barCountNow.value.coerceAtLeast(1)
+            val vis = visibleState.intValue.coerceIn(minVisibleNow.value.coerceIn(1, bcNow), bcNow).coerceAtLeast(1)
+            val maxOffNow = (bcNow - vis).coerceAtLeast(0)
+            val offNow = offsetState.intValue.coerceIn(0, maxOffNow)
+            val startNow = (bcNow - offNow - vis).coerceAtLeast(0)
             if (plotWPx > 0f) {
-                val idx = (pos.x / (plotWPx / vis)).toInt().coerceIn(0, vis - 1) + start
+                val idx = (pos.x / (plotWPx / vis)).toInt().coerceIn(0, vis - 1) + startNow
                 if (idx != lastCrossIdx) {
                     lastCrossIdx = idx
+                    ChartStateKeyProbe.lastCrosshairIndex = idx
+                    ChartStateKeyProbe.crosshairEvents.incrementAndGet()
                     com.ceres.ui.data.Haptics.tick()
                 }
             }
@@ -461,18 +532,33 @@ fun KLineChart(
     val drawingsNow = rememberUpdatedState(drawings)
 
     val gestureModifier = Modifier
-        .pointerInput(bars) {
-            // barCount 在这里是 PointerInputScope（画布尺寸），与上面的 barCount 区分开
-            val canvasW = size.width
+
+        // 但必须在 key 里——chartGestures 的 onCrosshair/onLongPressAt 是否非空是拿它们算的，
+        // 放进闭包会让「设置里开关十字光标/选工具」在协程不重启时永远不生效。
+        .pointerInput(identityKey, secid, klt, crosshairEnabled, drawTool) {
+            ChartStateKeyProbe.klinePointerStarts.incrementAndGet()
+            // 画布尺寸与绘图区宽度在回调里现读（identity 不变时旋转/分屏不会重启 pointerInput）
+            val canvasScope = this
             val px = density
+            val plotWidth = { (canvasScope.size.width - GUTTER_DP * px).coerceAtLeast(1f) }
             // 十字光标要按 index 判"跨过一根"，这里把绘图区宽度留给组合期（State 对象，不会读到旧值）
-            plotWPx = (canvasW - GUTTER_DP * px).coerceAtLeast(1f)
+            plotWPx = plotWidth()
+            // 从「此刻」的窗口状态算 start/end（旧写法捕获组合期普通 Int start / barCount，pointerInput 不重启后会停在旧值）
+            fun window(): Triple<Int, Int, Int> {
+                val bc = barCountNow.value.coerceAtLeast(1)
+                val vis = visibleState.intValue.coerceIn(minVisibleNow.value.coerceIn(1, bc), bc)
+                val maxOff = (bc - vis).coerceAtLeast(0)
+                val offN = offsetState.intValue.coerceIn(0, maxOff)
+                val startN = (bc - offN - vis).coerceAtLeast(0)
+                return Triple(bc, vis, startN)
+            }
             chartGestures(
                 onPan = { dx ->
-                    val vis = visibleState.intValue.coerceAtLeast(1)
-                    val maxOff = (barCount - vis).coerceAtLeast(0)
+                    val bc = barCountNow.value.coerceAtLeast(1)
+                    val vis = visibleState.intValue.coerceIn(minVisibleNow.value.coerceIn(1, bc), bc)
+                    val maxOff = (bc - vis).coerceAtLeast(0)
                     val cur = offsetState.intValue.coerceIn(0, maxOff)
-                    val plotW = (canvasW - GUTTER_DP * px).coerceAtLeast(1f)
+                    val plotW = plotWidth()
                     val slot = plotW / vis
                     // 手指向右 = 看更早的数据。累计小数位移，避免慢速拖动被 roundToInt 吃掉
                     panCarry[0] += dx / slot
@@ -489,53 +575,63 @@ fun KLineChart(
                 },
                 onZoom = { factor ->
                     if (factor != 1f && factor.isFinite() && factor > 0f) {
-                        val vis = visibleState.intValue
-                        val next = (vis / factor).roundToInt().coerceIn(minVisible, barCount.coerceAtLeast(1))
+                        val bc = barCountNow.value.coerceAtLeast(1)
+                        val vis = visibleState.intValue.coerceIn(1, bc)
+                        val next = (vis / factor).roundToInt()
+                            .coerceIn(minVisibleNow.value.coerceIn(1, bc), bc)
                         if (next != vis) {
                             // 以右端为锚：放大时保留最新那几根，读图习惯是这样的
-                            val oldMax = (barCount - vis).coerceAtLeast(0)
+                            val oldMax = (bc - vis).coerceAtLeast(0)
                             val ratio = if (oldMax > 0) offsetState.intValue.coerceIn(0, oldMax).toFloat() / oldMax else 0f
                             visibleState.intValue = next
-                            val newMax = (barCount - next).coerceAtLeast(0)
+                            val newMax = (bc - next).coerceAtLeast(0)
                             offsetState.intValue = (ratio * newMax).roundToInt().coerceIn(0, newMax)
                         }
                     }
                 },
                 onDoubleTap = {
-                    visibleState.intValue = DEFAULT_VISIBLE_BARS.coerceIn(minVisible, barCount.coerceAtLeast(1))
+                    val bc = barCountNow.value.coerceAtLeast(1)
+                    visibleState.intValue = DEFAULT_VISIBLE_BARS.coerceIn(minVisibleNow.value.coerceIn(1, bc), bc)
                     offsetState.intValue = 0
                 },
-                onCrosshair = crossHandlerNow.value,
+                // 现读最新 crossHandler（组合期新建的 lambda 里带着此刻的 legendPx 等）：
+                // 直接传 .value 会在协程启动时把那一版 lambda 捕获死，后续重组更新不到
+                onCrosshair = if (crosshairEnabled) { pos -> crossHandlerNow.value?.invoke(pos) } else null,
                 // 画线优先于十字光标：水平线/文字靠长按落点，趋势线靠两次轻点。
                 // 两者都只在全屏页传非空；小图恒 null，行为与改动前逐像素一致。
                 onLongPressAt = if (drawToolNow.value == DrawKind.HLINE && drawPointNow.value != null) { pos ->
+                    val (bc, _, startN) = window()
+                    val plotW = plotWidth()
+                    plotWPx = plotW
+                    val idx = Drawings.indexAt(pos.x, plotW, visibleState.intValue, startN, bc)
                     drawPointNow.value!!(DrawPoint(
-                        index = Drawings.indexAt(pos.x, plotWPx, visibleState.intValue, start, barCount),
+                        index = idx,
                         price = Drawings.snapPrice(
-                            bars,
-                            Drawings.indexAt(pos.x, plotWPx, visibleState.intValue, start, barCount),
+                            barsNow.value,
+                            idx,
                             Drawings.priceAt(paneY(pos.y), mainAxis[0].toDouble(), mainAxis[1].toDouble(), mainAxis[2]),
                         ),
                     ))
                 } else null,
                 onTapAt = if (drawPointNow.value != null || pickDrawingNow.value != null) { pos ->
-                    val idx = Drawings.indexAt(pos.x, plotWPx, visibleState.intValue, start, barCount)
+                    val (bc, vis, startN) = window()
+                    val plotW = plotWidth()
+                    plotWPx = plotW
+                    val idx = Drawings.indexAt(pos.x, plotW, visibleState.intValue, startN, bc)
                     val price = Drawings.priceAt(paneY(pos.y), mainAxis[0].toDouble(), mainAxis[1].toDouble(), mainAxis[2])
                     // 水平线也接受轻点：长按需要按住 400ms 以上，多数人点一下没反应就以为坏了
                     // （真机反馈"画图功能无法交互"的第一嫌疑）。长按仍然可用，两条路都到同一个落点。
                     when (drawToolNow.value) {
                         DrawKind.HLINE, DrawKind.TREND, DrawKind.TEXT -> drawPointNow.value?.invoke(
-                            DrawPoint(idx, Drawings.snapPrice(bars, idx, price)),
+                            DrawPoint(idx, Drawings.snapPrice(barsNow.value, idx, price)),
                         )
                         // 没在画线：轻点是"选中/取消选中"，命中判定交给页面（它持有图形列表）
                         else -> {
-                            val plotW = plotWPx
-                            val vis = visibleState.intValue.coerceAtLeast(1)
                             val slot = if (plotW > 0f) plotW / vis else 1f
                             val hit = Drawings.hitTest(
                                 drawingsNow.value,
                                 pos.x, pos.y,
-                                xOf = { i -> (i - start) * slot + slot / 2f },
+                                xOf = { i -> (i - startN) * slot + slot / 2f },
                                 yOf = { p -> Drawings.yAt(p, mainAxis[0].toDouble(), mainAxis[1].toDouble(), mainAxis[2]) },
                                 slop = 18f * density,
                             )
@@ -551,13 +647,13 @@ fun KLineChart(
         Canvas(Modifier.fillMaxWidth().height(mainH)) {
             backdrop?.let { drawRect(it) }
             drawMainPane(
-                tm, bars, start, end, overlay, maPack, bollPack, tdPoints, showTd,
+                texts, bars, start, end, overlay, maPack, bollPack, tdPoints, showTd,
                 upColor, downColor, gridColor, axisColor, tones, ma60Ink,
                 showMoreHint = hasMore && off >= maxOffset, loadingMore = loadingMore,
                 hintBgColor = hintBgColor, srLevels = srLevels,
                 crossX = if (crossOn.value || previewCrosshairIndex != null) crossX.floatValue else null,
                 crossY = if (crossOn.value) crossY.floatValue else null,
-                crossAlpha = crossAlpha,
+                crossAlpha = if (previewCrosshairIndex != null) 1f else crossFade.value,
                 crossIdxOverride = previewCrosshairIndex,
                 pool = pathPool,
                 candleStyle = candleStyle,
@@ -572,9 +668,9 @@ fun KLineChart(
         Canvas(Modifier.fillMaxWidth().height(if (volIsSub) subH else volH)) {
             backdrop?.let { drawRect(it) }
             drawVolPane(
-                tm, bars, start, end, vol, upColor, downColor, gridColor, axisColor, tones,
+                texts, bars, start, end, vol, upColor, downColor, gridColor, axisColor, tones,
                 crossX = if (crossOn.value || previewCrosshairIndex != null) crossX.floatValue else null,
-                crossAlpha = crossAlpha,
+                crossAlpha = if (previewCrosshairIndex != null) 1f else crossFade.value,
                 crossIdxOverride = previewCrosshairIndex,
                 pool = pathPool,
                 gridAlpha = gridAlpha,
@@ -585,17 +681,17 @@ fun KLineChart(
             // 副图选了 VOL，就把副图这一层让给放大的成交量，避免同一份量柱画两遍
             Canvas(Modifier.fillMaxWidth().height(axisH)) {
                 backdrop?.let { drawRect(it) }
-                drawDateAxis(tm, bars, start, end, axisColor, klt)
+                drawDateAxis(texts, bars, start, end, axisColor, klt)
             }
         } else {
             LegendLine(subLegend, Modifier.fillMaxWidth().height(14.dp * legendScale), scale = legendScale, light = chartGridLight(gridColor))
             Canvas(Modifier.fillMaxWidth().height(subH + axisH)) {
                 backdrop?.let { drawRect(it) }
                 drawSubPane(
-                    tm, bars, start, end, pane, upColor, downColor, gridColor, axisColor, tones,
+                    texts, bars, start, end, pane, upColor, downColor, gridColor, axisColor, tones,
                     subH.toPx(), klt,
                     crossX = if (crossOn.value || previewCrosshairIndex != null) crossX.floatValue else null,
-                    crossAlpha = crossAlpha,
+                    crossAlpha = if (previewCrosshairIndex != null) 1f else crossFade.value,
                     crossIdxOverride = previewCrosshairIndex,
                     volumeUnit = volumeUnit,
                     pool = pathPool,
@@ -652,7 +748,7 @@ private fun DrawScope.plotWidth(): Pair<Float, Float> {
 // ─────────────────────────────────────────────────────────────────── 主图
 
 private fun DrawScope.drawMainPane(
-    tm: TextMeasurer,
+    texts: ChartTextCache,
     bars: List<Bar>,
     start: Int,
     end: Int,
@@ -688,7 +784,7 @@ private fun DrawScope.drawMainPane(
 ) {
     val win = bars.subList(start.coerceIn(0, bars.size), end.coerceIn(0, bars.size))
     if (win.size < 2) {
-        drawLabelLeft(tm, emptyText, axisColor, 12f * density, size.height / 2f)
+        drawLabelLeft(texts, emptyText, axisColor, 12f * density, size.height / 2f)
         return
     }
     val (gutter, plotW) = plotWidth()
@@ -765,7 +861,7 @@ private fun DrawScope.drawMainPane(
         val y = yFor(v)
         drawLine(gridMajor, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f * d)
         val awayFromTag = abs(y - yLast) > 7f * d && srYs.none { abs(y - it) < 8f * d }
-        if (awayFromTag) drawLabelRight(tm, formatTick(v, step), axisColor, size.width, y)
+        if (awayFromTag) drawLabelRight(texts, formatTick(v, step), axisColor, size.width, y)
         v += step
     }
     // 竖网格：按「每格几根柱子」的步长画，缩放后自动变密/变疏，且永远压在蜡烛上。
@@ -869,7 +965,7 @@ private fun DrawScope.drawMainPane(
             // A-017：原来价签只有数字，同一列上下几条虚线分不清哪条是支撑、哪条是阻力；
             // 强度（线宽三档）也没有文字身份。加「支/阻」前缀，价签自证身份（数字仍在）。
             val text = srLabel(lv.kind, lv.price)
-            val tw = tm.measure(AnnotatedString(text), KLineCrossStyle)
+            val tw = texts.measure(text, KLineCrossStyle)
             val bw = tw.size.width + 6f * d
             val bh = 11f * d
             val ty = (y - bh / 2f).coerceIn(0f, plotH - bh)
@@ -917,13 +1013,12 @@ private fun DrawScope.drawMainPane(
                 // 1..8 要弱于 9，但 0.45 的 alpha 混在浅色卡底上只有 ~2.2:1（tdx 报的可读性问题）：
                 // 浅色改成「先混 35% 近黑再用 0.75 alpha」，实测 4.6:1；深色维持 0.45 的层级感。
                 val partial = if (hit) 1f else if (gridLight) 0.75f else 0.45f
-                val style = TextStyle(
-                    fontSize = 8.sp,
-                    color = chartTdInk(color, gridLight).copy(alpha = partial),
-                    fontWeight = if (hit) FontWeight.Bold else FontWeight.Normal,
-                    fontFeatureSettings = "tnum",
+                // A-09：基础样式是常量，颜色经 tinted 缓存（每帧零新建 TextStyle）
+                val style = texts.tinted(
+                    if (hit) TdBoldStyle else TdNormalStyle,
+                    chartTdInk(color, gridLight).copy(alpha = partial),
                 )
-                val measured = tm.measure(AnnotatedString(p.count.toString()), style)
+                val measured = texts.measure(p.count.toString(), style)
                 // 与影线端点至少 12dp（要求 ≥6dp，这里留足余量让数字不贴影线）。
                 // 不做奇偶错行：错行会把 1..9 拆成两排，反而读不出「一串」的连续感。
                 val gap = 12f * d
@@ -954,7 +1049,7 @@ private fun DrawScope.drawMainPane(
     if (showMoreHint) {
         val label = if (loadingMore) "加载中…" else "← 上拉加载更多"
         // 垫一层底色：提示语压在蜡烛上会糊成一团灰线，读不出字
-        val measured = tm.measure(AnnotatedString(label), AxisStyle.copy(color = axisColor))
+        val measured = texts.measure(label, texts.tinted(AxisStyle, axisColor))
         val padX = 4f * d
         val padY = 2f * d
         // 居中放：贴左边缘会压住最早那几根蜡烛
@@ -965,7 +1060,7 @@ private fun DrawScope.drawMainPane(
             size = Size(measured.size.width + padX * 2f, measured.size.height + padY * 2f),
             cornerRadius = CornerRadius(4f * d),
         )
-        drawLabelLeft(tm, label, axisColor, hintX, plotH * 0.5f)
+        drawLabelLeft(texts, label, axisColor, hintX, plotH * 0.5f)
     }
 
     // 最新价标签（右轴），画在刻度文字之后，保证不被压住。
@@ -982,16 +1077,16 @@ private fun DrawScope.drawMainPane(
             cornerRadius = CornerRadius(2f * d),
         )
         val tagText = fixed(last.close, 2)
-        val tl = tm.measure(AnnotatedString(tagText), KLineCrossStyle)
+        val tl = texts.measure(tagText, KLineCrossStyle)
         drawText(tl, topLeft = Offset(size.width - tagW / 2f - tl.size.width / 2f, ty + (tagH - tl.size.height) / 2f))
     }
 
     // 十字光标（真正的最高层），用同一条 state 路径
     // 画线在十字线**之前**：光标要压在线上面（不然读数被线挡住）
-    drawDrawings(tm, drawings, selectedDrawingId, start, n, slot, plotW, plotH, nLo, nHi, upColor, axisColor)
+    drawDrawings(texts, drawings, selectedDrawingId, start, n, slot, plotW, plotH, nLo, nHi, upColor, axisColor)
 
     drawCrosshairMain(
-        tm, win, n, slot, plotW, plotH, nLo, nHi, crossX, crossY, crossAlpha, crossIdxOverride,
+        texts, win, n, slot, plotW, plotH, nLo, nHi, crossX, crossY, crossAlpha, crossIdxOverride,
         axisColor, hintBgColor ?: gridColor, upColor, downColor,
     )
 }
@@ -1003,7 +1098,7 @@ private fun DrawScope.drawMainPane(
  * 所以缩放、平移、切周期都不会"线在 A 处、手点在 B 处"。
  */
 private fun DrawScope.drawDrawings(
-    tm: TextMeasurer,
+    texts: ChartTextCache,
     drawings: List<Drawing>,
     selectedId: Long?,
     start: Int,
@@ -1043,7 +1138,7 @@ private fun DrawScope.drawDrawings(
                     drawLine(c, Offset(0f, y), Offset(plotW, y), strokeWidth = w)
                     // 价格标签贴右轴外侧：轴 gutter 只有 42dp，字宽进不去，所以画在 gutter 里靠右
                     val text = Drawings.labelText(dr.price)
-                    val laid = tm.measure(text, AxisStyle.copy(color = pillInk))
+                    val laid = texts.measure(text, texts.tinted(AxisStyle, pillInk))
                     val ty = clampLabelY(y, laid.size.height.toFloat(), 0f, plotH)
                     drawRoundRect(
                         color = pillBg,
@@ -1067,7 +1162,7 @@ private fun DrawScope.drawDrawings(
             is Drawing.Note -> {
                 val x = xOf(dr.at.index)
                 val y = yOf(dr.at.price)
-                val laid = tm.measure(dr.text, AxisStyle.copy(color = pillInk))
+                val laid = texts.measure(dr.text, texts.tinted(AxisStyle, pillInk))
                 val padX = 3f * d
                 val padY = 1.5f * d
                 // 标注默认画在点的**右上**；靠到右边界时翻到左侧，避免被 gutter 切掉
@@ -1091,7 +1186,7 @@ private fun DrawScope.drawDrawings(
 
 /** 常驻成交量层：量柱按当根 K 线涨跌着色，MA5/MA10 两条量均线。 */
 private fun DrawScope.drawVolPane(
-    tm: TextMeasurer,
+    texts: ChartTextCache,
     bars: List<Bar>,
     start: Int,
     end: Int,
@@ -1145,9 +1240,9 @@ private fun DrawScope.drawVolPane(
     drawLine(gridMajor, Offset(0f, 0f), Offset(plotW, 0f), strokeWidth = 1f * d)
     drawLine(gridMajor, Offset(0f, h - 1f), Offset(plotW, h - 1f), strokeWidth = 1f * d)
     // 量轴给两档（顶部最大值 + 中间值）：只标一个数读者估不出柱高比例，通达信/同花顺都是两档
-    drawLabelRight(tm, formatVolume(maxV, volumeUnitOf(volumeUnit)), axisColor, size.width, 6f * d)
+    drawLabelRight(texts, formatVolume(maxV, volumeUnitOf(volumeUnit)), axisColor, size.width, 6f * d)
     drawLine(gridMajor, Offset(0f, h / 2f), Offset(plotW, h / 2f), strokeWidth = 1f * d)
-    drawLabelRight(tm, formatVolume(top / 2.0, volumeUnitOf(volumeUnit)), axisColor, size.width, h / 2f)
+    drawLabelRight(texts, formatVolume(top / 2.0, volumeUnitOf(volumeUnit)), axisColor, size.width, h / 2f)
     drawBarGrid(start, n, slot, plotW, h, gridMajor, d)
     drawCrosshairLine(n, slot, plotW, h, crossX, crossAlpha, crossIdxOverride, axisColor)
 
@@ -1175,7 +1270,7 @@ private fun DrawScope.drawVolPane(
 // ─────────────────────────────────────────────────────────────────── 副图
 
 private fun DrawScope.drawSubPane(
-    tm: TextMeasurer,
+    texts: ChartTextCache,
     bars: List<Bar>,
     start: Int,
     end: Int,
@@ -1248,7 +1343,7 @@ private fun DrawScope.drawSubPane(
         if (isZero) hasZeroTick = true
         drawLine(gridMajor, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f * d)
         drawLabelRight(
-            tm, compactTick(v, step, volumeUnit), axisColor, size.width,
+            texts, compactTick(v, step, volumeUnit), axisColor, size.width,
             clampLabelY(y, 11f * d, 0f, plotH),
             style = if (isZero) ZeroTickStyle else AxisStyle,
         )
@@ -1311,14 +1406,14 @@ private fun DrawScope.drawSubPane(
         // 只多画这一行字，不动 niceRange 算出来的其它刻度。
         if (!hasZeroTick) {
             drawLabelRight(
-                tm, "0", axisColor, size.width,
+                texts, "0", axisColor, size.width,
                 clampLabelY(y0, 11f * d, 0f, plotH),
                 style = ZeroTickStyle,
             )
         }
     }
 
-    drawDateAxis(tm, bars, start, end, axisColor, klt)
+    drawDateAxis(texts, bars, start, end, axisColor, klt)
 }
 
 /**
@@ -1330,7 +1425,7 @@ private fun DrawScope.drawSubPane(
  * 3. 判断跨天/跨年时拿 `bars[s+idx-1]` 比，而不是拿上一个采样点比 —— 采样间隔 25% 根，
  *    中间那根跨年的话补不上年份。
  */
-private fun DrawScope.drawDateAxis(tm: TextMeasurer, bars: List<Bar>, start: Int, end: Int, axisColor: Color, klt: Int) {
+private fun DrawScope.drawDateAxis(texts: ChartTextCache, bars: List<Bar>, start: Int, end: Int, axisColor: Color, klt: Int) {
     val s = start.coerceIn(0, bars.size)
     val e = end.coerceIn(0, bars.size)
     if (e - s < 2) return
@@ -1356,11 +1451,11 @@ private fun DrawScope.drawDateAxis(tm: TextMeasurer, bars: List<Bar>, start: Int
                 label = "${st.day.substring(5)} ${st.time}"
             }
             if (label.isEmpty()) return@forEach
-            val w = labelWidth(tm, label)
+            val w = labelWidth(texts, label)
             // 中心对准蜡烛中心，再夹进绘图区：首末两个天然贴边，不会被右轴 gutter 切掉
             val cx = slot * idx + slot / 2f
             val left = (cx - w / 2f).coerceIn(0f, (plotW - w).coerceAtLeast(0f))
-            drawLabelLeft(tm, label, axisColor, left, axisY)
+            drawLabelLeft(texts, label, axisColor, left, axisY)
             prevDrawn = st
             prevLabel = label
         }
@@ -1434,7 +1529,7 @@ private fun DrawScope.drawCrosshairLine(
  * 所以这里只认 [crossAlpha]，不判断"是否还在按着"。
  */
 private fun DrawScope.drawCrosshairMain(
-    tm: TextMeasurer,
+    texts: ChartTextCache,
     win: List<Bar>,
     n: Int,
     slot: Float,
@@ -1485,10 +1580,7 @@ private fun DrawScope.drawCrosshairMain(
 
     // 右轴价格气泡
     val tagText = fixed(price, 2)
-    val tl = tm.measure(
-        AnnotatedString(tagText),
-        TextStyle(fontSize = 9.sp, fontFeatureSettings = "tnum"),
-    )
+    val tl = texts.measure(tagText, CrossInfoStyle)
     val tagW = max(40f * d, tl.size.width + 6f * d)
     val tagH = 12f * d
     val ty = (cy - tagH / 2f).coerceIn(0f, plotH - tagH)
@@ -1516,10 +1608,7 @@ private fun DrawScope.drawCrosshairMain(
     // 拿不到参考价就印「—」，不许印 0.00%（那会被读成"平盘"）
     val pctText = pct?.let { pctText(it) } ?: "—"
     val line = "${bar.date}  ${fixed(bar.close, 2)}  $pctText  ${PctBasis.PREV_BAR.label}"
-    val info = tm.measure(
-        AnnotatedString(line),
-        TextStyle(fontSize = 9.sp, fontFeatureSettings = "tnum"),
-    )
+    val info = texts.measure(line, CrossInfoStyle)
     val bw = info.size.width + 10f * d
     val bh = info.size.height + 7f * d
     drawRoundRect(
@@ -1539,3 +1628,40 @@ internal fun srLabel(kind: SrKind, price: Double): String =
 
     // 自己写 `String.format("%.2f")` 会在 4 位小数的转债上把有效差价抹平（arch-check 会拦）。
     (if (kind == SrKind.SUPPORT) "支 " else "阻 ") + com.ceres.ui.component.formatPrice(price)
+
+/** A-09：绘制期文本样式常量（原先在 draw 里每帧 new TextStyle）。 */
+private val CrossInfoStyle = TextStyle(fontSize = 9.sp, fontFeatureSettings = "tnum")
+// 九转计数：只有一处 `8.sp` 字面量（tickok 基线按「文件+字号+序号」记账，写两处会算新增站点）；
+// 粗体由 copy 派生（文件级只建一次）。
+private val TdNormalStyle = TextStyle(fontSize = 8.sp, fontWeight = FontWeight.Normal, fontFeatureSettings = "tnum")
+private val TdBoldStyle = TdNormalStyle.copy(fontWeight = FontWeight.Bold)
+
+/**
+ * A-07 探针计数：KLineChart 各 `remember` 的 calculation 真正执行（重建）次数。
+ *
+ * 为什么放在生产文件里：探针必须打到**生产这一行**（与 `QuantRowProbe` / `ScrollFreeze.stats`
+ * 同惯例），不在测试里抄一份副本复述。生产只做一次 `AtomicInteger.incrementAndGet()`，
+ * 不读取、不参与任何结果，无锁、无分配。
+ * 判据见 `tools/smoke/com/ceres/preview/ChartLegendProbe.kt`：
+ * 同输入强制重组（换 overlay 之外的无关状态迫使 KLineChart 重组）→ 各计数 Δ0；
+ * 换 overlay / 平移可见窗口 / 换副图 / 暂停九转 → 对应计数 Δ1 且文本与旧路径逐字一致。
+ */
+object ChartLegendProbe {
+    /** 整个 KLineChart 组合函数重新执行的次数（只在函数体第一行 +1；证明「确实重组过」）。 */
+    val recompositions = java.util.concurrent.atomic.AtomicInteger()
+    val tonesBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val ma60InkBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val mainLegendBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val subLegendBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val volLegendBuilds = java.util.concurrent.atomic.AtomicInteger()
+    fun reset() {
+        recompositions.set(0); tonesBuilds.set(0); ma60InkBuilds.set(0)
+        mainLegendBuilds.set(0); subLegendBuilds.set(0); volLegendBuilds.set(0)
+    }
+    fun snapshot(): Map<String, Int> = linkedMapOf(
+        "recompositions" to recompositions.get(),
+        "tones" to tonesBuilds.get(), "ma60Ink" to ma60InkBuilds.get(),
+        "mainLegend" to mainLegendBuilds.get(), "subLegend" to subLegendBuilds.get(),
+        "volLegend" to volLegendBuilds.get(),
+    )
+}

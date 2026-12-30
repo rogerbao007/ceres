@@ -1,4 +1,5 @@
 package com.ceres.data.bond
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Json
 import com.ceres.data.JsonValue
@@ -55,9 +56,9 @@ internal object SinaBondSource : BondSource {
         val f = body.split(',')
         if (f.size < 32) return Result.Err("新浪单只行情格式异常")
         val name = f[0]
-        val open = f[1].toDoubleOrNull() ?: 0.0
-        val prevClose = f[2].toDoubleOrNull() ?: 0.0
-        val price = f[3].toDoubleOrNull() ?: 0.0
+        val open = FastDouble.parse(f[1]) ?: 0.0
+        val prevClose = FastDouble.parse(f[2]) ?: 0.0
+        val price = FastDouble.parse(f[3]) ?: 0.0
         if (price <= 0) return Result.Err("$name 现价为 0（停牌或未上市）")
         val pct = if (prevClose > 0) (price - prevClose) / prevClose * 100.0 else 0.0
         val bond = ConvertibleBond(
@@ -65,7 +66,7 @@ internal object SinaBondSource : BondSource {
             name = name,
             price = price,
             pct = pct,
-            amount = f[9].toDoubleOrNull() ?: 0.0,
+            amount = FastDouble.parse(f[9]) ?: 0.0,
             turnover = 0.0,
             stockCode = "",
             stockName = "",

@@ -1,4 +1,5 @@
 package com.ceres.data.bond
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Bar
 import com.ceres.data.Json
@@ -78,8 +79,8 @@ internal object BondIntraday {
             if (parts.size < 3) continue
             val hhmm = parts[0]
             if (hhmm.length != 4) continue
-            val price = parts[1].toDoubleOrNull() ?: continue
-            val vol = parts[2].toDoubleOrNull() ?: 0.0
+            val price = FastDouble.parse(parts[1]) ?: continue
+            val vol = FastDouble.parse(parts[2]) ?: 0.0
             cumVol += vol
             cumPv += vol * price
             val avg = if (cumVol > 0) cumPv / cumVol else price
@@ -153,9 +154,9 @@ internal object BondIntraday {
             out.add(
                 TrendPoint(
                     time = parts[0].substringAfter(' ').take(5),
-                    price = parts[2].toDoubleOrNull() ?: continue,
-                    avg = parts[7].toDoubleOrNull() ?: 0.0,
-                    volume = parts[5].toDoubleOrNull() ?: 0.0,
+                    price = FastDouble.parse(parts[2]) ?: continue,
+                    avg = FastDouble.parse(parts[7]) ?: 0.0,
+                    volume = FastDouble.parse(parts[5]) ?: 0.0,
                 )
             )
         }

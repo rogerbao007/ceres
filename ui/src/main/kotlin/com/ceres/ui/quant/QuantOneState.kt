@@ -3,6 +3,7 @@ package com.ceres.ui.quant
 import com.ceres.data.Quote
 import com.ceres.data.ScreenFilter
 import com.ceres.data.ScreenHit
+import com.ceres.data.screen.QuantWarmupState
 import com.ceres.ui.screen.ModePolicy
 
 /**
@@ -100,6 +101,15 @@ data class OneState(
     val presetSel: Set<String> = emptySet(),
     /** 本轮快照时刻（epoch ms），供 AI payload 的 `snapshotAt`；null = 不知道。 */
     val snapshotAt: Long? = null,
+    /**
+     * B6a：当前显示的是**旧值**（SWR 返回旧值 / 显式标旧，例如数据层 `旧盘快照 · 场次 … · HH:mm 落盘
+     * （后台刷新中）`）。`OneEvent.Done(result, stale = true)` 置位；新结果 `Done(…, stale = false)`
+     * 或 `StartScan` / 失败 / 切档清掉。
+     *
+     * 契约：stale=true 时 UI **必须**在显眼处报数据时间（[dataTimeLine]）；展示不了就别标 stale
+     * （"做不到展示就不做 SWR"）。
+     */
+    val stale: Boolean = false,
     /** 派生矩阵是否就绪（`QuantResult.derivedReady?.ready`）；null = 这一轮没问到。 */
     val derivedOk: Boolean? = null,
 ) {
@@ -113,7 +123,8 @@ data class OneState(
 sealed interface OneEvent {
     data object StartScan : OneEvent
     data class Progress(val phase: String, val done: Int, val total: Int, val unit: String) : OneEvent
-    data class Done(val result: QuantResult) : OneEvent
+    /** B6a：`stale = true` = SWR 返回旧值（旧数据先上屏，刷新还在后台跑）。默认 false 兼容旧调用。 */
+    data class Done(val result: QuantResult, val stale: Boolean = false) : OneEvent
     data class Fail(val message: String) : OneEvent
     data class SetMode(val mode: QuantMode) : OneEvent
     data class SetThreshold(val threshold: Int) : OneEvent
@@ -145,6 +156,7 @@ fun reduce(s: OneState, e: OneEvent): OneState = when (e) {
         hits = emptyList(),
         scan = ScanSummary(),
         derivedOk = null,
+        stale = false,
     )
 
     is OneEvent.Progress -> if (s.phase != OnePhase.SCANNING && s.phase != OnePhase.WARMING) s else s.copy(
@@ -165,8 +177,9 @@ fun reduce(s: OneState, e: OneEvent): OneState = when (e) {
                 hits = emptyList(),
                 scan = r.scan,
                 note = r.note,
+                stale = false,
             )
-            r.loading -> s.copy(phase = OnePhase.SCANNING)
+            r.loading -> s.copy(phase = OnePhase.SCANNING, stale = false)
             failedWhy != null -> s.copy(
                 phase = OnePhase.FAILED,
                 failure = failedWhy,
@@ -175,6 +188,7 @@ fun reduce(s: OneState, e: OneEvent): OneState = when (e) {
                 note = null,
                 financeMissing = false,
                 financeBlocked = false,
+                stale = false,
             )
             else -> s.copy(
                 phase = OnePhase.READY,
@@ -188,6 +202,7 @@ fun reduce(s: OneState, e: OneEvent): OneState = when (e) {
                 financeMissing = r.financeMissing,
                 financeBlocked = r.financeBlocked,
                 derivedOk = r.derivedReady?.let { it.ready },
+                stale = e.stale,
             )
         }
     }
@@ -198,6 +213,7 @@ fun reduce(s: OneState, e: OneEvent): OneState = when (e) {
         hits = emptyList(),
         financeMissing = false,
         financeBlocked = false,
+        stale = false,
     )
 
     // reducer 这一层切档只改状态并清掉上一档结果（否则"按中线扫的 4 只"会被长线档拿来
@@ -228,6 +244,7 @@ fun reduce(s: OneState, e: OneEvent): OneState = when (e) {
         presetSel = emptySet(),
         draft = FilterDraft(),
         strategy = null,
+        stale = false,
     )
 
     is OneEvent.SetThreshold -> s.copy(threshold = clampThreshold(e.threshold))
@@ -249,12 +266,36 @@ fun scoreOf(s: OneState, hit: ScreenHit): Int? {
 
 private fun Double.roundToIntForUi(): Int = kotlin.math.round(this).toInt().coerceIn(0, 100)
 
+/** 阈值无关全量行的行数上界（= 派生批量 `DERIVED_MAX_ROWS=4000` 同口径；A-04 内存总账按此估 0.5MB）。 */
+const val BASE_ROWS_MAX = 4000
+
 /**
- * 阈值过滤 + 排序（**唯一**列表口径）。
+ * A-04 探针计数（与 `ScrollFreeze.countRow` / `LayoutProbe` 同惯例：生产只多一次自增，无锁无分配）。
  *
- * 规则：评分 ≥ 阈值 → 进列表；未评分（null）→ 也进（但排在末尾、显示「—」），
- * 因为"算不出评分"是"判不了"，不是"不及格"。排序：score 降序，同分按 secid 升序（稳定、可复现）。
+ * 判据出处（`QuantOneCountProbe`）：
+ * - [baseBuilds] = `baseRows` 执行次数（含排序）；阈值拖动不得变。
+ * - [baseSorts]  = `baseRows` 里的排序次数（阈值拖动必须为 0）。
+ * - [hitBuilds]  = `countHits` 执行次数；[shownBuilds] = `rowsForThreshold` 执行次数。
+ * - [oneWrites] / [progressWrites] = 页面 `one` 与 `scanProgress` 的写入次数（`ProbeMutableState` 计数）。
  */
+object QuantRowProbe {
+    val baseBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val baseSorts = java.util.concurrent.atomic.AtomicInteger()
+    val hitBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val shownBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val oneWrites = java.util.concurrent.atomic.AtomicInteger()
+    val progressWrites = java.util.concurrent.atomic.AtomicInteger()
+
+    fun reset() {
+        baseBuilds.set(0)
+        baseSorts.set(0)
+        hitBuilds.set(0)
+        shownBuilds.set(0)
+        oneWrites.set(0)
+        progressWrites.set(0)
+    }
+}
+
 /** 全部命中行（不按阈值过滤）；显示行与落盘都用它，保证"盘上那份"能重新拉阈值。 */
 fun allRows(s: OneState, tags: Map<String, List<String>> = s.tags): List<OneRow> = s.hits.map { h ->
     OneRow(
@@ -269,16 +310,54 @@ fun allRows(s: OneState, tags: Map<String, List<String>> = s.tags): List<OneRow>
     )
 }
 
-fun visibleRows(s: OneState, tags: Map<String, List<String>> = s.tags): List<OneRow> {
+/**
+ * 阈值无关的全量行（**只按「评分/命中/标签/勾选预设」重算**；阈值拖动不碰它）。
+ *
+ * A-04 拆分的由来：以前 [visibleRows] 把"排序"和"阈值过滤"揉在一起，阈值每拖一档就要重排
+ * 全量（≤4000 行），而排序结果与阈值无关 —— 排序只跟命中/评分/标签/勾选预设变。
+ *
+ * 行数上界 [BASE_ROWS_MAX]（与派生批量上限同口径，防呆）：超出部分丢弃，不参与命中数/显示行。
+ *
+ * 规则：勾选了预设策略 = **额外约束**：只留命中任一勾选策略的行（`tagsFor` 已把缺轴的行判成
+ * "不命中"，所以这里不会把"判不了"混成"命中"）。没勾 = 不约束。
+ * 排序：评分行 score 降序、同分 secid 升序；未评分（null）行排在末尾。
+ */
+fun baseRows(s: OneState, tags: Map<String, List<String>> = s.tags): List<OneRow> {
+    QuantRowProbe.baseBuilds.incrementAndGet()
     val rows = allRows(s, tags)
-    // 勾选了预设策略 = **额外约束**：只留命中任一勾选策略的行（`tagsFor` 已把缺轴的行判成"不命中"，
-    // 所以这里不会把"判不了"混成"命中"）。没勾 = 不约束。
     val gate: (OneRow) -> Boolean =
         if (s.presetSel.isEmpty()) { _ -> true } else { r -> r.tags.any { it in s.presetSel } }
-    val scored = rows.filter { it.score != null && it.score!! >= s.threshold && gate(it) }
+    val scored = rows.filter { it.score != null && gate(it) }
     val unscored = rows.filter { it.score == null && gate(it) }
-    return scored.sortedWith(compareByDescending<OneRow> { it.score }.thenBy { it.secid }) + unscored
+    QuantRowProbe.baseSorts.incrementAndGet()
+    return (scored.sortedWith(compareByDescending<OneRow> { it.score }.thenBy { it.secid }) + unscored)
+        .take(BASE_ROWS_MAX)
 }
+
+/** [baseRows] 上「阈值过滤」的派生：评分行 score ≥ threshold + 未评分行（保持 baseRows 顺序，不排序）。 */
+fun rowsForThreshold(base: List<OneRow>, threshold: Int): List<OneRow> {
+    QuantRowProbe.shownBuilds.incrementAndGet()
+    return base.filter { it.score == null || it.score!! >= threshold }
+}
+
+/** [baseRows] 上「≥阈值命中数」的派生（与 [rowsForThreshold] 同一判据，只数评分行）。 */
+fun countHits(base: List<OneRow>, threshold: Int): Int {
+    QuantRowProbe.hitBuilds.incrementAndGet()
+    return base.count { it.score != null && it.score!! >= threshold }
+}
+
+/**
+ * 阈值过滤 + 排序（兼容入口：纯函数/探针/落盘仍用它）。
+ *
+ * 规则（**唯一**列表口径，文本与顺序一直不变）：评分 ≥ 阈值 → 进列表；未评分（null）→ 也进
+ * （但排在末尾、显示「—」），因为"算不出评分"是"判不了"，不是"不及格"。排序：score 降序，
+ * 同分按 secid 升序（稳定、可复现）。
+ *
+ * A-04 起实现 = [rowsForThreshold] ∘ [baseRows]；组合期请用页面里按
+ * `(baseRows, threshold)` 分别 remember 的版本（阈值拖动不重排）。
+ */
+fun visibleRows(s: OneState, tags: Map<String, List<String>> = s.tags): List<OneRow> =
+    rowsForThreshold(baseRows(s, tags), s.threshold)
 
 
 fun screeningFilter(s: OneState, limit: Int = 60): ScreenFilter = s.draft.toFilter(limit)
@@ -494,15 +573,43 @@ fun progressText(s: OneState): String = when (s.phase) {
 }
 
 /**
+ * 仪表盘一行文案（A-04：进度读独立的 [scanProgress]，不再从 `one` 里读每 tick 改写的进度字段）。
+ *
+ * 只读 `scanProgress`（页面里是局部 State，只有仪表盘这一项在组合期读它）：SCANNING / WARMING
+ * 阶段若数据层已发布实时进度就用它；还没发布（`null`）就退回 `one` 自己的阶段/字段（StartScan
+ * 刚下的那一帧），文案逐字与 [progressText] 旧口径相同（"启动…" / "全市场首扫中：准备中"）。
+ * READY / IDLE / FAILED 与进度无关，直接走 [progressText]。
+ */
+fun progressText(scanProgress: QuantWarmupState.Scanning?, s: OneState): String {
+    if (scanProgress == null) return progressText(s)
+    return when (s.phase) {
+        OnePhase.SCANNING -> if (scanProgress.total > 0) {
+            "${scanProgress.phase} ${scanProgress.done}/${scanProgress.total} ${scanProgress.unit}"
+        } else "${scanProgress.phase}…"
+        OnePhase.WARMING -> {
+            val ph = scanProgress.phase.ifBlank { "准备中" }
+            if (scanProgress.total > 0) {
+                "全市场首扫中：$ph ${scanProgress.done}/${scanProgress.total} ${scanProgress.unit}"
+            } else "全市场首扫中：$ph"
+        }
+        else -> progressText(s)
+    }
+}
+
+/**
  * 阈值旁那句「≥阈值命中 N 只」。
  *
  * 只允许在 [OnePhase.READY] 印数字：扫描中/未开始/失败三种状态下面板本来就没有数据，
  * 印「命中 0 只」就是 R10 那类"把没取到画成 0"（探针 `QuantOneStateProbe` 会判红）。
+ *
+ * A-04：[hitCount] 由调用方从阈值无关的 [baseRows] 派生（`countHits(base, s.threshold)`），
+ * 本函数不再内部重算 `visibleRows(s)`（那是排序+过滤的全量走一遍）。**无默认参数**：逼调用方
+ * 用同源派生值，避免顺手又走慢路径。
  */
-fun thresholdLine(s: OneState): String = when (s.phase) {
+fun thresholdLine(s: OneState, hitCount: Int): String = when (s.phase) {
     OnePhase.READY -> if (s.financeBlocked && s.hits.isEmpty()) {
         "≥${s.threshold} 分：财务未备齐，暂不统计命中"
-    } else "≥${s.threshold} 分命中 ${visibleRows(s).count { it.score != null && it.score!! >= s.threshold }} 只"
+    } else "≥${s.threshold} 分命中 $hitCount 只"
     OnePhase.SCANNING -> "≥${s.threshold} 分：扫描中"
     OnePhase.WARMING -> "≥${s.threshold} 分：全市场首扫中"
     OnePhase.IDLE -> "≥${s.threshold} 分：还没扫"
@@ -519,6 +626,43 @@ fun thresholdLine(s: OneState): String = when (s.phase) {
  * 为什么要有它：以前 `SetDraft`/`TogglePreset` 只改状态、**不重扫也不提示**，
  * 于是"勾一个非核心预设 → 列表恒空"被空态写成「都低于阈值」（归因错）。
  */
+// ── B6a：数据时间 / 旧数据提示行（显眼处；SWR 返回旧值时必须能报出数据时间）──────────────────
+
+/** 数据层两种交代都写着落盘时刻：`全市场 5587 只 · 15:03 落盘快照（场次 …）` / `旧盘快照 · 场次 … · 15:03 落盘（后台刷新中）`。 */
+private val NOTE_HHMM_RE = Regex("(\\d{1,2}:\\d{2})\\s*落盘")
+private val QUANT_HHMM_FMT: java.time.format.DateTimeFormatter = java.time.format.DateTimeFormatter.ofPattern("HH:mm")
+private val QUANT_TZ: java.time.ZoneId = java.time.ZoneId.of("Asia/Shanghai")
+
+/** B6a：epoch ms → 东八区 `HH:mm`（A 股口径；只用于"这份数据是什么时候的"）；null/<=0 → null。 */
+fun quantHhmm(atMs: Long?): String? {
+    if (atMs == null || atMs <= 0L) return null
+    return runCatching { java.time.Instant.ofEpochMilli(atMs).atZone(QUANT_TZ).format(QUANT_HHMM_FMT) }.getOrNull()
+}
+
+/**
+ * B6a：数据时间（`HH:mm`）。优先 `snapshotAt`（快照/恢复时刻）；拿不到就从数据层交代 [OneState.note]
+ * 里取落盘时刻；都没有 = null（不知道就说不知道，不编时间）。
+ */
+fun dataTimeOf(s: OneState): String? =
+    quantHhmm(s.snapshotAt) ?: s.note?.let { NOTE_HHMM_RE.find(it)?.groupValues?.getOrNull(1) }
+
+/**
+ * B6a：仪表盘「数据时间 / 旧数据」提示行（渲染在 `QuantOnePage` 仪表盘卡 SnapshotBadge 下方）。
+ *
+ * - [OneState.stale] = true（SWR 返回旧值）：**先说旧**——`旧数据 · 数据时间 HH:mm · 后台刷新中`；
+ *   数据时间未知时写 `数据时间未知`，绝不编一个时间；
+ * - 不陈旧：READY 且拿得到数据时间 → `数据时间 HH:mm`；
+ * - 其余（IDLE / 未扫过 / 拿不到时间）→ null（**不占版面**：改前 IDLE 样张保持 0 px）。
+ */
+fun dataTimeLine(s: OneState): String? {
+    val t = dataTimeOf(s)
+    return when {
+        s.stale -> "旧数据 · " + (t?.let { "数据时间 $it" } ?: "数据时间未知") + " · 后台刷新中"
+        s.phase == OnePhase.READY && t != null -> "数据时间 $t"
+        else -> null
+    }
+}
+
 fun sigOf(s: OneState): String {
     val d = s.draft
     val presets = s.presetSel.sorted().joinToString(",")

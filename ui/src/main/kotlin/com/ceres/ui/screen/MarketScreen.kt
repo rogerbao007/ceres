@@ -178,7 +178,7 @@ fun MarketScreen(state: AppState) {
     }
     // 取数一律带 error：rememberData 会把 Result.Err 吞掉，失败时页面只是一直空着，
 
-    val (rawIndices, indicesErr) = rememberDataWithRetry("indices:$retryTick", cachedIndices, DisplayPrefs.quoteRefreshSeconds, dataset = com.ceres.data.perf.DayPolicy.Dataset.QUOTES, market = clockMarket) {
+    val (rawIndices, indicesErr) = rememberDataWithRetry("indices:$retryTick", cachedIndices, DisplayPrefs.quoteRefreshSeconds, dataset = com.ceres.data.perf.DayPolicy.Dataset.QUOTES, market = clockMarket, retainKey = "market:indices:${clockMarket.name}") {
         state.repo.indices()
     }
 
@@ -190,6 +190,7 @@ fun MarketScreen(state: AppState) {
         secids = com.ceres.data.MarketMode.fromKey(DisplayPrefs.marketMode).indices.map { it.secid },
         reason = "行情页首屏",
         refreshSeconds = DisplayPrefs.quoteRefreshSeconds,
+        retainKey = "market:page:${clockMarket.name}",
     )
     // 港美/期货的整包把代理板块放在 `marketBoards`（A 股放 `boards`）：
     // 先取出来给下面的 `proxyBoards` 用 —— 整包已经付过这一次请求，别让它再打一遍。
@@ -200,6 +201,7 @@ fun MarketScreen(state: AppState) {
         key = "marketBoards:${marketMode.name}:${bundleBoards != null}",
         initial = com.ceres.data.MarketBoards(),
         market = clockMarket,
+        retainKey = "market:proxyBoards:${clockMarket.name}",
     ) {
         // 整包（`Caller.MARKET` → `PageBundle.marketBoards`）先给；拿不到才自己取。
         // 港美的整包 `BOARDS` 段就是代理板块（`GlobalRepository.kt:291` → `marketBoards()`），
@@ -224,6 +226,7 @@ fun MarketScreen(state: AppState) {
     val (rawBoards, boardsErr) =
         rememberDataWithRetry(
             "boards:${boardKind.name}:$retryTick", emptyList(), DisplayPrefs.boardRefreshSeconds, dataset = com.ceres.data.perf.DayPolicy.Dataset.BOARDS, market = clockMarket,
+            retainKey = "market:boards:${clockMarket.name}:${boardKind.name}",
         ) {
             state.repo.boards(boardKind, 10)
         }
@@ -231,6 +234,7 @@ fun MarketScreen(state: AppState) {
     val (rawRanked, rankedErr) =
         rememberDataWithRetry(
             "rank:${rankKind.name}:$retryTick", emptyList(), DisplayPrefs.boardRefreshSeconds, dataset = com.ceres.data.perf.DayPolicy.Dataset.RANK, market = clockMarket,
+            retainKey = "market:rank:${clockMarket.name}:${rankKind.name}",
         ) {
             state.repo.rank(rankKind)
         }
@@ -261,7 +265,7 @@ fun MarketScreen(state: AppState) {
 
     val proxyOnly = proxyBoards.rows.any { it.proxy != "index" }
     // 榜单行的 sparkline：与自选行/指数卡同一个入口（SparkFeed.kt 的 rememberSparkSeries）
-    val rankSpark = rememberSparkSeries(state.repo, ranked.map { it.secid }.take(40), clockMarket, retryTick)
+    val rankSpark = rememberSparkSeries(state.repo, ranked.map { it.secid }.take(40), clockMarket, retryTick, retainKey = "market:rankSpark:${clockMarket.name}:${rankKind.name}")
     // 交易时段/时钟必须自己走：早期用 remember{now()} 直接冻结在首次组合的那一刻，
 
     // 时段与倒计时统一走 SessionPill 的 rememberSessionState：交易时段 15s 一跳、收盘后 60s 一跳，
@@ -274,6 +278,7 @@ fun MarketScreen(state: AppState) {
             // 涨跌家数是**榜单/板块量级**的数据（东财推送 15s 一变），不是报价 3s ——
             // 不传就按 QUOTES 档轮询，等于每 3 秒打一次家数接口（2026-12-05 修）。
             dataset = com.ceres.data.perf.DayPolicy.Dataset.RANK,
+            retainKey = "market:breadth:${clockMarket.name}",
         ) {
             state.repo.breadth()
         }
@@ -307,7 +312,7 @@ fun MarketScreen(state: AppState) {
         }
     }
     // 三大指数走势：统一入口（SparkFeed.kt）。收盘后不接日线兜底（宁可不画，也不拿近期收盘冒充今天走势）。
-    val indexSparkRaw = rememberSparkSeries(state.repo, indices.take(3).map { it.secid }, clockMarket, retryTick)
+    val indexSparkRaw = rememberSparkSeries(state.repo, indices.take(3).map { it.secid }, clockMarket, retryTick, retainKey = "market:indexSpark:${clockMarket.name}")
     val openNow = MarketClock.sessionState(clockMarket).isOpen
     val indexSpark = remember(indexSparkRaw, openNow) {
         if (openNow) indexSparkRaw else indexSparkRaw.filterValues { it.xs != null }
@@ -606,7 +611,14 @@ fun MarketScreen(state: AppState) {
                                     maxLines = 1,
                                 )
                             }
-                            PctText(q.pct, 13.sp, modifier = Modifier.alpha(staleDim(q.stale)), rawText = quotePctRawText(q))
+                            // A-03：这一列是定宽 62dp 的 wrap-content 槽 → intrinsic 缓存（布局宽度 = 墨迹宽）。
+                            PctText(
+                                q.pct,
+                                13.sp,
+                                modifier = Modifier.alpha(staleDim(q.stale)),
+                                rawText = quotePctRawText(q),
+                                wrapMaxWidth = 62.dp,
+                            )
 
                         }
                     }
@@ -1071,37 +1083,71 @@ internal fun <T> rememberDataWithRetry(
      * 但每处调用都应显式传——不传就回到"任何页面成功都来叫醒我"。
      */
     dataset: com.ceres.data.perf.DayPolicy.Dataset = com.ceres.data.perf.DayPolicy.Dataset.QUOTES,
+    /**
+     * A 方案（页面保活）的稳定键：非空才参与「离开再回来首帧不重取」。
+     * 必须稳定、含市场与类别/标的、**不含** retryTick/size；null = 老行为。
+     */
+    retainKey: String? = null,
     block: suspend () -> Result<T>,
 ): Pair<T, String?> {
-    var value by remember(key) { mutableStateOf(initial) }
-    var error by remember(key) { mutableStateOf<String?>(null) }
+    val pageGate = com.ceres.ui.component.LocalPageGate.current
+    val rk = retainKey?.takeIf { com.ceres.ui.component.PageRetain.enabled }
+    val retained = remember(rk) {
+        if (rk == null) null else com.ceres.ui.component.PageRetain.getWithTime(rk)?.takeIf { (_, at) ->
+            com.ceres.ui.component.shouldSkipFirstFetch(true, market, at, System.currentTimeMillis())
+        }
+    }
+    @Suppress("UNCHECKED_CAST")
+    var value by remember(key, rk) { mutableStateOf(if (retained != null) retained.first as T else initial) }
+    var error by remember(key, rk) { mutableStateOf<String?>(null) }
+    val skipConsumed = remember(rk) { booleanArrayOf(false) }
     val period = refreshSeconds.coerceAtLeast(0)
+    // A-01/A-13b 收口：与 Load.kt 的 rememberData 同一套唤醒式等待 —— 隐藏 tab 挂起在
+    // awaitPageActive（切回即醒），切后台/锁屏挂起在 awaitVisible（回前台即醒），
+    // 不再每 2 秒醒一次空转。owner==null（离屏预览/探针）一律视为可见，绝不死等。
+    val visGate = remember(key) { com.ceres.ui.component.VisibilityGate() }
+    val lifecycleOwner = runCatching { androidx.lifecycle.compose.LocalLifecycleOwner.current }.getOrNull()
     val latestBlock by androidx.compose.runtime.rememberUpdatedState(block)
-    LaunchedEffect(key, period, dataset, market) {
+    LaunchedEffect(key, period, dataset, market, rk) {
         var first = true
         var misses = 0
         while (true) {
+            if (pageGate?.active == false || !visGate.isVisible(lifecycleOwner?.lifecycle)) {
+                com.ceres.ui.component.awaitPageActive(pageGate)
+                visGate.awaitVisible(lifecycleOwner?.lifecycle)
+            }
             val st = com.ceres.data.clock.MarketClock.sessionState(market)
             val eff = com.ceres.ui.component.PollPolicy.effectivePeriod(period, st, dataset, market)
-            if (!first && eff <= 0 && misses !in 1..2) {
+            if (first && rk != null && !skipConsumed[0] && retained != null) {
+                // 回页首帧：保活值已晚于最近收盘、市场不在动 → 不取数（A 方案）
+                skipConsumed[0] = true
+                first = false
+                com.ceres.data.perf.StartupSignal.markReady("load-retained")
+            } else if (!first && eff <= 0 && misses !in 1..2) {
                 delay(com.ceres.ui.component.PollPolicy.waitMs(0, st))
                 continue
-            }
-            val r = withContext(Dispatchers.IO) { latestBlock() }
-            misses = if (r is Result.Err) misses + 1 else 0
-            when (r) {
-                is Result.Ok -> {
-                    value = r.value
-                    error = null
+            } else {
+                val epochAt = com.ceres.ui.component.PageRetain.epoch
+                val r = withContext(Dispatchers.IO) { latestBlock() }
+                misses = if (r is Result.Err) misses + 1 else 0
+                when (r) {
+                    is Result.Ok -> {
+                        value = r.value
+                        error = null
+                        if (rk != null && com.ceres.ui.component.PageRetain.epoch == epochAt) {
+                            com.ceres.ui.component.PageRetain.put(rk, r.value, com.ceres.ui.component.PageRetain.now())
+                        }
+                    }
+                    // 失败不覆盖旧值：屏幕上的数字继续保持上一次成功的快照（先本地再刷新）
+                    is Result.Err -> error = r.message
                 }
-                // 失败不覆盖旧值：屏幕上的数字继续保持上一次成功的快照（先本地再刷新）
-                is Result.Err -> error = r.message
-            }
-            // 冷启动缓冲（2026-12-23）：首屏首轮取数结算即算"就绪"（成功/失败都算），
-            // 开屏浮层的 isReady 读这个信号。
-            if (first) {
-                com.ceres.data.perf.StartupSignal.markReady(if (r is Result.Ok) "load" else "load-err")
-                first = false
+                // 冷启动缓冲（2026-12-23）：首屏首轮取数结算即算"就绪"（成功/失败都算），
+                // 开屏浮层的 isReady 读这个信号。
+                if (first) {
+                    com.ceres.data.perf.StartupSignal.markReady(if (r is Result.Ok) "load" else "load-err")
+                    first = false
+                    skipConsumed[0] = true
+                }
             }
             val sleep = com.ceres.ui.component.PollPolicy.nextWaitMs(eff, st, misses)
             if (eff <= 0 || st.session != com.ceres.data.clock.MarketClock.Session.TRADING) {

@@ -1,4 +1,5 @@
 package com.ceres.data.eastmoney
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.FinancialReport
 import com.ceres.data.FinancialRow
@@ -219,7 +220,7 @@ internal object FinancialSource {
      * 这就是「不许填 0」的落点：只有真的拿到 0 才返回 0.0。
      */
     private fun dbl(r: JsonValue, key: String): Double? =
-        r.get(key)?.asStringOrNull()?.trim()?.toDoubleOrNull()
+        FastDouble.parse(r.get(key)?.asStringOrNull()?.trim())
 
     private class Table(val rows: List<JsonValue>, val error: String?)
 

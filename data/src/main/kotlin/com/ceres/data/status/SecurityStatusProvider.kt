@@ -1,4 +1,5 @@
 package com.ceres.data.status
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Json
 import com.ceres.data.JsonValue
@@ -214,7 +215,7 @@ object SecurityStatusProvider {
             val time = runCatching { LocalTime.of(stamp.substring(8, 10).toInt(), stamp.substring(10, 12).toInt(), stamp.takeLast(2).toInt()) }
                 .getOrNull() ?: return@mapNotNull null
             if (time < LocalTime.of(9, 25) || session.atTime(time).atZone(zone).toInstant().toEpochMilli() > fetchedAtMs) return@mapNotNull null
-            if (!listOf(3, 5, 6, 37).all { i -> f[i].toDoubleOrNull()?.let { it.isFinite() && it > 0 } == true }) return@mapNotNull null
+            if (!listOf(3, 5, 6, 37).all { i -> FastDouble.parse(f[i])?.let { it.isFinite() && it > 0 } == true }) return@mapNotNull null
             SecurityStatus(secid, SecurityKind.RESUMED, day, day, "东财停复牌+腾讯当日成交", fetchedAtMs)
         }.distinct().toList()
     }

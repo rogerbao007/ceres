@@ -5,6 +5,7 @@ import com.ceres.data.FlowSnapshot
 import com.ceres.data.MarketMode
 import com.ceres.data.Quote
 import com.ceres.data.clock.MarketClock
+import com.ceres.data.units.FastDouble
 import java.util.Calendar
 import com.ceres.ui.data.WatchlistKvStore
 import androidx.compose.runtime.getValue
@@ -420,7 +421,7 @@ object PoolStore {
                 secid = f[0],
                 name = f[1],
                 addedAtMs = f[2].toLongOrNull() ?: 0L,
-                priceAtAdd = f[3].toDoubleOrNull() ?: 0.0,
+                priceAtAdd = FastDouble.parse(f[3]) ?: 0.0,
                 reason = f[4],
                 lastHitMs = f[5].toLongOrNull() ?: 0L,
                 hitCount = f[6].toIntOrNull() ?: 1,

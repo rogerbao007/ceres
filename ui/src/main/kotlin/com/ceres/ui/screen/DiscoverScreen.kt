@@ -269,8 +269,11 @@ fun DiscoverScreen(state: AppState) {
             info.totalItemsCount > 0 && last >= info.totalItemsCount - 3
         }
     }
-    androidx.compose.runtime.LaunchedEffect(needMore, allNews.size) {
-        if (needMore) loadMore()
+    // B 方案（tab 根常驻）下，隐藏的发现页不测量 → `needMore` 会停在离开时的值；
+    // 不判活动态就会在后台一路翻到上限。组合期读 active（订阅切换），回页时 effect 重跑补上。
+    val pageActive = com.ceres.ui.component.LocalPageGate.current?.active != false
+    androidx.compose.runtime.LaunchedEffect(needMore, allNews.size, pageActive) {
+        if (needMore && pageActive) loadMore()
     }
 
     // 下拉刷新（B-117）：发现页唯一刷新入口是 retryTick（key 变即重跑概念/资讯/热股），这里直接用它。

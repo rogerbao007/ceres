@@ -8,6 +8,7 @@ import com.ceres.data.status.SecurityStatus
 import com.ceres.data.status.SecurityStatusStore
 import com.ceres.data.status.isResumedQuote
 import com.ceres.data.units.Units
+import com.ceres.data.units.FastDouble
 import com.ceres.ui.data.WatchlistKvStore
 import com.ceres.ui.data.WatchlistStorage
 import java.util.Locale
@@ -619,7 +620,7 @@ object AlertStorage {
             val f = line.split('\t')
             if (f.size < 5) return@mapNotNull null
             val kind = AlertKind.entries.firstOrNull { it.name == f[3] } ?: return@mapNotNull null
-            val threshold = f[4].toDoubleOrNull() ?: return@mapNotNull null
+            val threshold = FastDouble.parse(f[4]) ?: return@mapNotNull null
             val secid = f[1].trim()
             if (secid.isEmpty()) return@mapNotNull null
             PriceAlert(
@@ -631,7 +632,7 @@ object AlertStorage {
                 enabled = f.getOrNull(5) != "0",
                 createdAtMs = f.getOrNull(6)?.toLongOrNull() ?: 0L,
                 firedAtMs = f.getOrNull(7)?.toLongOrNull(),
-                firedPrice = f.getOrNull(8)?.toDoubleOrNull(),
+                firedPrice = FastDouble.parse(f.getOrNull(8)),
                 expiresAtMs = f.getOrNull(9)?.toLongOrNull(),
                 sessionOnly = f.getOrNull(10) != "0",
             )

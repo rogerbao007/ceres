@@ -1,4 +1,5 @@
 package com.ceres.data.bond
+import com.ceres.data.units.FastDouble
 
 
 object BondTerms {
@@ -19,7 +20,7 @@ object BondTerms {
         val re = Regex("第([一二三四五六七八九十0-9]{1,3})年\\s*([0-9]+(?:\\.[0-9]+)?)\\s*%")
         for (m in re.findAll(explain)) {
             val year = chineseNumber(m.groupValues[1]) ?: continue
-            val rate = m.groupValues[2].toDoubleOrNull() ?: continue
+            val rate = FastDouble.parse(m.groupValues[2]) ?: continue
             if (year in 1..30 && rate in 0.0..20.0) byYear[year] = rate
         }
         if (byYear.isEmpty()) return emptyList()
@@ -39,7 +40,7 @@ object BondTerms {
     fun maturityRedeemPct(redeemClause: String): Double? {
         if (redeemClause.isBlank()) return null
         val re = Regex("面值的\\s*([0-9]{2,3}(?:\\.[0-9]+)?)\\s*%")
-        val v = re.find(redeemClause)?.groupValues?.get(1)?.toDoubleOrNull() ?: return null
+        val v = FastDouble.parse(re.find(redeemClause)?.groupValues?.get(1)) ?: return null
         return if (v in 100.0..150.0) v else null
     }
 

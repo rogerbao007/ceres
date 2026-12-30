@@ -763,7 +763,9 @@ class HybridRepository(
             while (true) {
                 kotlinx.coroutines.delay(com.ceres.data.perf.MemoryBudget.RSS_SAMPLE_MS)
                 runCatching {
-                    com.ceres.data.perf.MemoryBudget.gates(http.cacheLimits(), emptyList()) {
+                    // D-1：保留名单来自 UI 注册的 provider；不再写死 emptyList（否则 600MB 闸门
+                    // 会把自选分时/日K 一并按"非自选"淘汰）。provider 为空时由 MemoryBudget 跳过定向淘汰。
+                    com.ceres.data.perf.MemoryBudget.gates(http.cacheLimits()) {
                         com.ceres.data.perf.PrefetchPlanner.pause()
                     }
                 }
@@ -3431,6 +3433,21 @@ class HybridRepository(
         return Result.Ok(com.ceres.data.localdb.DerivedMatrix.readiness(db))
     }
 
+    /**
+     * B7：按 secid 读取派生矩阵行（`DerivedMatrix.readRows` / 既有常驻行表），
+     * 不做全市场谓词扫描。量化粗筛与打分都走这里，避免每页两次整表 `scan`。
+     */
+    override suspend fun derivedRows(
+        secids: List<String>,
+    ): Result<com.ceres.data.localdb.DerivedMatrix.RowsResult> {
+        val db = tdxLocalDb ?: return Result.Err("派生矩阵还没建（本地库未就绪）")
+        val r = com.ceres.data.localdb.DerivedMatrix.readRows(db, secids)
+        if (r is Result.Err && com.ceres.data.localdb.DerivedMatrix.problem(db) != null) {
+            kickMatrixBuild(db)
+        }
+        return r
+    }
+
     override suspend fun derivedRebuild(): Result<String> {
         val db = tdxLocalDb ?: return Result.Err("本地库未就绪（没有 TDX 数据目录）")
 
@@ -3509,6 +3526,9 @@ class HybridRepository(
     }
 
     override fun cachedTrends(secid: String, days: Int): List<TrendPoint> = http.cachedTrends(secid, days)
+
+    override fun cachedTrendsMemory(secid: String, days: Int): List<TrendPoint> =
+        http.cachedTrendsMemory(secid, days)
 
     override fun cachedBars(secid: String, klt: Int): List<Bar> = http.cachedBars(secid, klt)
 

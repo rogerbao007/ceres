@@ -868,6 +868,22 @@ object MarketClock {
         return shortDaysOf(market)[ymd8] ?: profile(market).lastCloseMinute
     }
 
+    /**
+     * 最近一次"已经过去的收盘时刻"（epoch ms，按 [market] 的收盘分钟，含半日市早收）。
+     *
+     * 三种情形都要落到"某个交易日的收盘"：
+     * - 今天是交易日且已过收盘 → 今天收盘；
+     * - 今天是交易日但还没到收盘（含早盘/午休/未开盘）→ 上一个交易日的收盘；
+     * - 今天不是交易日（周末/节假日）→ 上一个交易日的收盘。
+     * 用 [prevTradeDayMarket] 而不是"减 1 天"：跨周末/长假时减一天会落到休市日。
+     */
+    fun lastCloseBefore(nowMs: Long, market: ClockMarket = ClockMarket.CN): Long {
+        val c = at(nowMs, market)
+        val closeMin = closeMinuteOn(c.date, market)
+        val day = if (c.isTradeDay && c.minutes >= closeMin) c.date else prevTradeDayMarket(c.date, market)
+        return at(day, 0, market = market).epochMillis + closeMin * 60_000L
+    }
+
     /** 半日市表（`yyyyMMdd` → 早收分钟；在线权威 > 内置）。只读，供探针/诊断。 */
     fun shortDays(market: ClockMarket): Map<String, Int> =
         shortDaysOf(market) + MarketCalendarOnline.shortDays(market)

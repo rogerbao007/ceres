@@ -5,15 +5,26 @@ import com.ceres.data.MarketRepository
 import com.ceres.data.Quote
 import com.ceres.data.Result
 import com.ceres.data.ScreenFilter
+import com.ceres.data.ScreenResult
+import com.ceres.data.Tri
 import com.ceres.ui.theme.DisplayPrefs
 import com.ceres.data.ScreenHit
 import com.ceres.data.errorOrNull
 import com.ceres.data.localdb.DerivedMatrix
 import com.ceres.data.screen.LocalScreen
+import com.ceres.data.screen.SnapshotBank
 import com.ceres.data.screen.QuantWarmup
 import com.ceres.data.screen.QuantWarmupState
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 /** 结果来自哪里。页面顶部必须直说，不能把榜单样本冒充成全市场筛选。 */
 enum class QuantSource(val label: String) {
@@ -162,6 +173,7 @@ private suspend fun MarketRepository.fetchFlows(
     secids: List<String>,
     deadlineMs: Long,
     onProgress: ((Int) -> Unit)? = null,
+    scanContext: QuantScanContext? = null,
 ): Pair<Map<String, FlowSnapshot>, FlowFetchStats> {
     val out = java.util.concurrent.ConcurrentHashMap<String, FlowSnapshot>()
     val stats = FlowFetchStats()
@@ -180,7 +192,11 @@ private suspend fun MarketRepository.fetchFlows(
                 async {
                     val remain = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
                     val r: Result<FlowSnapshot>? = try {
-                        kotlinx.coroutines.withTimeoutOrNull(remain) { this@fetchFlows.flowSnapshot(id) }
+                        if (scanContext != null) {
+                            scanContext.flowSnapshot(this@fetchFlows, id, deadlineMs)
+                        } else {
+                            kotlinx.coroutines.withTimeoutOrNull(remain) { this@fetchFlows.flowSnapshot(id) }
+                        }
                     } catch (t: Throwable) {
                         Result.Err(t.message ?: t::class.simpleName ?: "异常")
                     }
@@ -212,11 +228,18 @@ internal suspend fun scoreBatchFor(
     repo: MarketRepository,
     quotes: List<Quote>,
     weights: FactorWeights,
+    /** B7：`applyRich` 同页已读的派生行；null = 打分自己读一次。 */
+    prefetchedDerivedRows: Map<String, DerivedMatrix.Row>? = null,
+    prefetchedDerivedError: String? = null,
+    /** B1：同页多预设共享的扫描句柄（确认材料按 secid 复用）。 */
+    scanContext: QuantScanContext? = null,
 ): ScoreBatch {
     if (quotes.isEmpty()) return ScoreBatch(emptyMap(), emptyMap(), QuantInputCoverage())
     // ① 主力资金：并发 flowSnapshot 补 mainInflowPct（超预算/失败保持 null，不伪造 0）。
     val t0 = System.currentTimeMillis()
-    val (flowBySecid, flowStats) = repo.fetchFlows(quotes.map { it.secid }, t0 + SCORE_FLOW_BUDGET_MS)
+    val (flowBySecid, flowStats) = repo.fetchFlows(
+        quotes.map { it.secid }, t0 + SCORE_FLOW_BUDGET_MS, scanContext = scanContext,
+    )
     val (failed, firstErr, budgetHit) = Triple(flowStats.failed, flowStats.firstErr, flowStats.budgetHit)
     val flowNote = buildList {
         if (budgetHit) add("预算 ${SCORE_FLOW_BUDGET_MS}ms 用尽")
@@ -225,9 +248,15 @@ internal suspend fun scoreBatchFor(
     val batch = QuantScoreInputs.collect(
         repo, quotes, flowBySecid,
         flowRequested = quotes.size, flowNote = flowNote,
+        prefetchedDerivedRows = prefetchedDerivedRows,
+        prefetchedDerivedError = prefetchedDerivedError,
+        scanContext = scanContext,
     )
     return try {
-        val baseScores = QuantScore.score(batch.inputs, weights)
+        // B2：分位排序表只建一次；先用基础分挑 AI 前 N，只对变化的前 N 行带 AI 重算，
+        // 不再对全批调用两次 QuantScore.score（全市场两次排序/聚合）。
+        val ranks = QuantScore.ranksFor(batch.inputs)
+        val baseScores = QuantScore.scoreWithRanks(batch.inputs, weights, ranks)
         val topIds = baseScores.filter { it.total != null }
             .sortedByDescending { it.total ?: 0.0 }
             .take(QuantAiScore.MAX_CODES)
@@ -236,11 +265,11 @@ internal suspend fun scoreBatchFor(
         val ai = QuantAiScore.compute(repo, quotes.filter { it.secid in topSet })
         // 财报/估值两处补位已经在 `QuantScoreInputs.collect` 里统一做了（全市场快照，非逐票），
         // 这里只负责把 AI 研判并进输入。
-        val withAi = batch.inputs.map { i ->
-            val v = ai[i.secid] ?: return@map i
-            i.copy(aiScore = v.score, aiPoints = v.points)
-        }
-        val scores = QuantScore.score(withAi, weights).associateBy { it.secid }
+        val scores = batch.inputs.mapIndexed { idx, i ->
+            val v = ai[i.secid] ?: return@mapIndexed baseScores[idx]
+            val merged = i.copy(aiScore = v.score, aiPoints = v.points)
+            QuantScore.scoreWithRanks(listOf(merged), weights, ranks).first()
+        }.associateBy { it.secid }
         ScoreBatch(scores, ai, batch.coverage)
     } catch (t: Throwable) {
         // 不静默吞错：失败原因进 coverage 说明（界面 confirmNote 可见），分数如实为空。
@@ -309,6 +338,13 @@ data class QuantResult(
     val scanned: Int get() = scan.scanned
     /** 兼容读取：是否全市场。 */
     val scannedFull: Boolean get() = scan.fullScan
+
+    /**
+     * B7：`applyRich` 已读取的派生行（仅同一次 loadQuant 内传给打分，不参与 data class
+     * equals/toString/copy，也不随 QuantMemo 成品缓存保留）。null=同页没读过，打分自己读。
+     */
+    internal var scoreDerivedRows: Map<String, DerivedMatrix.Row>? = null
+    internal var scoreDerivedError: String? = null
 }
 
 /** `applyRich` 的产出：行情、命中、交代文案，以及扫描面三个数（喂给 [ScanSummary]）。 */
@@ -328,6 +364,10 @@ private data class RichOutcome(
     val derivedNeeded: Int = 0,
     /** 命中批次里有 PE 的只数（r8p-10 披露用）。0 = 本轮没有估值条件。 */
     val peCovered: Int = 0,
+    /** B7：本次 `applyRich` 已读取的派生矩阵行（同页打分复用，避免二次读/二次扫描）。 */
+    val derivedRows: Map<String, DerivedMatrix.Row> = emptyMap(),
+    val derivedRowsFetched: Boolean = false,
+    val derivedRowsError: String? = null,
 )
 
 /** 二次确认最多问几只：逐笔单只 167–1513ms，120 只要一分钟以上，不能让页面等。 */
@@ -359,6 +399,7 @@ private suspend fun MarketRepository.applyRich(
     filter: ScreenFilter,
     rows: List<Quote>,
     sort: SortKey,
+    scanContext: QuantScanContext? = null,
 ): RichOutcome {
     if (!filter.hasRichAxes) {
         // 只走旧六轴的预设（涨停回踩、高换手…）也要有 score/理由：
@@ -376,89 +417,68 @@ private suspend fun MarketRepository.applyRich(
         )
     }
 
-    // ---- 派生轴（量比以外的日线派生量）：走数据层的派生矩阵，扫全库而不是取样 ----
-    // 分母是本轮进入精判的候选，分子取这些候选和矩阵的交集。
+    // ---- 派生轴（量比以外的日线派生量）：按 secid 读常驻矩阵行，不再全表 derivedScan ----
+    // B7：只读本轮候选（panel 超集）的矩阵行；粗筛在本地对这些行过 coarsePredicate，
+    // 与旧 derivedScan(hits) ∩ quotes 等价；同时把行视图留给同页打分复用（不再二次读）。
     var matrixCovered = 0
     val matrixNeeded = rows.size
     var pool = rows
     var rowMap: Map<String, DerivedMatrix.Row> = emptyMap()
-    // 扫描时看过的全部矩阵行（含 SKIP 放行的）：精判时 `rowMap` 没有记录就用它兜底。
-    val allRows = HashMap<String, DerivedMatrix.Row>(8192)
+    var allRows: Map<String, DerivedMatrix.Row> = emptyMap()
     var scanNote: String? = null
     var matrixErr: String? = null
     var scannedRows = rows.size
     var exhausted = true
     val usesDerived = with(Screening) { filter.hasDerivedAxes }
+    var derivedRowsFetched = false
+    var derivedRowsError: String? = null
     if (usesDerived) {
         val cnOnly = filter.markets.isEmpty() || filter.markets.all { it.equals("cn", ignoreCase = true) }
         if (!cnOnly) {
             matrixErr = "派生量只覆盖 A 股，当前市场条件（${filter.markets.joinToString()}）下未参与判定"
         } else {
-            // 谓词里顺手把放行的行收下来：`ScanResult.Hit` 只带 secid 与缺列，不带数值，
-            // 而正式判定要用矩阵里的值（比再算一遍更可信，也避免两套口径）。
-            val kept = HashMap<String, DerivedMatrix.Row>(256)
-            // 2026-12-16 修 P0：原来的 `kept` 只装**粗筛命中**的行，而真正进精判的是"这一批取回的行情"，
-            // 两者不是同一集合（粗筛遇 SKIP 会全体放行）→ `rowMap[q.secid]` 大量 null → 派生量全空 →
-            // 记进 `missing` → 条件按 SKIP 放行 → 命中数虚高（MID 实测 hits=4000=上限，界面还报缺轴）。
-            // 现在扫描时把**看过的每一行**都记下（Row 是矩阵里已有的对象，这里只存引用，不复制、不联网）。
-            val coarse = coarsePredicate(filter)
-            when (val scan = derivedScan { id, row ->
-                    allRows[id] = row
-                    coarse(id, row).also { if (it) kept[id] = row }
-                }) {
+            val quoteById = rows.associateBy { it.secid }
+            when (val fetched = if (scanContext != null) scanContext.derivedRows(this) else derivedRows(rows.map { it.secid })) {
                 is Result.Ok -> {
-                    // 只统计本轮已有有效候选报价的交集；不能让已阻断行占精判上限，
-                    // 也不能拿全库行数除以粗筛后候选数（会出现覆盖率超过 100%）。
-                    val quoteById = rows.associateBy { it.secid }
-                    matrixCovered = quoteById.keys.count { it in allRows }
-                    // 2026-11-27 修 P0-A：以前 `hitIds.take(400)` 一把截断，而 `scan()` 内部按 secid 升序，
-                    // 于是"命中 5575 只"里只有 0.000x 段被取回 → 沪市 6 头、创业板 30x、科创 688 整批消失。
-                    // 现在：先按**可比指标**排序（涨幅 5 日、其次距 60 日高），再分批 400 取行情精判，
-                    // 满足 limit 就停；抬头写"已扫 N 只"里的 N 是**真取回的批次行数**。
-                    // 不许按 secid 排（那样只会让 0.000x 段永远排前面）；按粗筛条件里的可比指标
-                    // 排——5 日涨幅优先、其次距 60 日高——这批先取回来的就是"最可能进结果"的票。
-                    val idOrder = compareByDescending<String> {
-                        kept[it]?.get(DerivedMatrix.Col.FIVE_RET) ?: Double.NEGATIVE_INFINITY
-                    }.thenByDescending {
-                        kept[it]?.get(DerivedMatrix.Col.DIST60) ?: Double.NEGATIVE_INFINITY
+                    derivedRowsFetched = true
+                    // B1：句柄里读的是面板超集；本 preset 仍只保留自己的候选行（Row 引用共享，不复制 Row）。
+                    val rowsById = if (scanContext != null) {
+                        fetched.value.rows.filterKeys { it in quoteById }
+                    } else fetched.value.rows
+                    allRows = rowsById
+                    matrixCovered = quoteById.keys.count { it in rowsById }
+                    val coarse = coarsePredicate(filter)
+                    // 只对请求的这一批码过粗筛（rowsById 已是 panel 超集的视图，不再全市场遍历）。
+                    val hitIds = ArrayList<String>(minOf(rowsById.size, 512))
+                    for ((id, row) in rowsById) {
+                        if (id in quoteById && coarse(id, row)) hitIds.add(id)
                     }
-                    val hitIds = scan.value.hits.map { it.secid }.filter { it in quoteById }.sortedWith(idOrder)
-                    rowMap = hitIds.mapNotNull { id -> kept[id]?.let { id to it } }.toMap()
-
-                    // 本轮已取到的全市场快照行**（`rows`），不再为每个候选批量重打 `quotesBatch` /
-                    // `quotesWithValuation`。原来这一步会逐批联网：弱网/限速时一批失败整批为空 →
-                    // 命中直接变 0（实测 118s 后「命中 0 只」），或被 25s 超时误杀。
-                    // `rows` 就是同一 snapshot 经同一 filter 过完旧轴的结果（判据口径一致）。
+                    val idOrder = compareByDescending<String> {
+                        rowsById[it]?.get(DerivedMatrix.Col.FIVE_RET) ?: Double.NEGATIVE_INFINITY
+                    }.thenByDescending {
+                        rowsById[it]?.get(DerivedMatrix.Col.DIST60) ?: Double.NEGATIVE_INFINITY
+                    }.thenBy { it }   // 与旧 scan 的 secid 升序初始序保持一致（同分同距时顺序不漂）
+                    hitIds.sortWith(idOrder)
+                    rowMap = hitIds.associateWith { rowsById.getValue(it) }
                     val gathered = ArrayList<Quote>(minOf(hitIds.size, DERIVED_MAX_ROWS))
                     var from = 0
-                    var staged: List<ScreenHit> = emptyList()
-                    // 2026-12-15 修：原来的循环条件里带 `staged.size < filter.limit`，一凑够 60 只
-                    // 就停，`exhausted` 于是恒为 false —— 卡片把"数据层已确知扫全"的长线写成
-                    // 「已扫 1600 只（取样，非全市场）」，而"命中 209 只"只是**前 400 行里的下界**，
-
-                    // 现在：粗筛行**全部精判完毕**才收工（`limit` 只截"显示"，不截"统计"）；
-                    // 上限 4000 行是防呆（A 股全市场 5585 行、命中集不会比它大）。
+                    // 只收集行情，不做 staged 判定（旧版每批 400 行都 evaluateAll + 重排一次，
+                    // 最终结果又在下面统一 evaluateAll，staged 的结果从未被使用）。
                     while (from < hitIds.size && from <= 4000) {
                         val to = minOf(from + DERIVED_MAX_ROWS, hitIds.size)
-                        val batch = hitIds.subList(from, to)
-                        // 本地快照行查表（零联网）。查不到 = 旧轴没放行它（`rows` 是同一 `filter`
-                        // 过完 `LocalScreen` 的结果），按未命中处理。
-                        val got = batch.mapNotNull { quoteById[it] }
+                        val got = hitIds.subList(from, to).mapNotNull { quoteById[it] }
                         gathered += got.filter { it.isTradableStock(filter.suspended) }
                         from = to
-                        staged = Screening.evaluateAll(filter, gathered, order = screenHitComparator(sort)) { q ->
-                            val base = Derived.of(q, null, null)
-                            (rowMap[q.secid] ?: allRows[q.secid])
-                                ?.let { row -> with(Screening) { row.toDerived(base) } } ?: base
-                        }
                     }
                     pool = gathered
-                    scannedRows = from            // 真取回过行情的矩阵行数
+                    scannedRows = from
                     exhausted = from >= hitIds.size
-                    scanNote = "已扫 $scannedRows 只（派生量库 ${scan.value.scanned} 只中的命中集）× ${if (exhausted) "全部" else "按需"}精判"
+                    scanNote = "已扫 $scannedRows 只（派生量库 ${fetched.value.scanned} 只中的命中集）× ${if (exhausted) "全部" else "按需"}精判"
                 }
                 is Result.Err -> {
-                    matrixErr = "派生量不可用（${humanReason(scan.message)}），本轮只按其余条件筛"
+                    derivedRowsFetched = true
+                    derivedRowsError = fetched.message
+                    matrixErr = "派生量不可用（${humanReason(fetched.message)}），本轮只按其余条件筛"
                 }
             }
         }
@@ -525,6 +545,9 @@ private suspend fun MarketRepository.applyRich(
             scanned = scannedRows, derived = usesDerived, exhausted = exhausted,
             coarse = rowMap.size, derivedCovered = matrixCovered,
             derivedNeeded = if (usesDerived) matrixNeeded else 0,
+            derivedRows = if (derivedRowsFetched) allRows else emptyMap(),
+            derivedRowsFetched = derivedRowsFetched,
+            derivedRowsError = derivedRowsError,
         )
     }
     if (filter.hasFundamentalAxes) {
@@ -540,7 +563,8 @@ private suspend fun MarketRepository.applyRich(
         // 只有股息率（要 `StockDetail`）仍受 `FIN_CONFIRM_MAX` 的预算限制。
         var finSnapWhy: String? = null
         val finSnap = runCatching {
-            when (val fr = fundamentals(hits.map { it.quote.secid })) {
+            when (val fr = scanContext?.fundamentals(this, hits.map { it.quote.secid })
+                ?: fundamentals(hits.map { it.quote.secid })) {
                 is Result.Ok -> fr.value
                 is Result.Err -> { finSnapWhy = fr.message; emptyMap() }
             }
@@ -551,14 +575,17 @@ private suspend fun MarketRepository.applyRich(
         for ((i, h) in finTargets.withIndex()) {
             QuantLive.step(i)
             if (System.currentTimeMillis() - startedAt > FIN_BUDGET_MS) break
-            val rep = (financials(h.quote.secid) as? Result.Ok)?.value
+            val rep = (scanContext?.financial(this, h.quote.secid)
+                ?: financials(h.quote.secid)) as? Result.Ok
+            val repValue = rep?.value
             // 股息率只存在 `StockDetail` 里，且只有真的启用了股息条件才去取详情（详情比财报重）。
             val det = if (filter.dividendYield?.isEmpty == false) {
-                (detail(h.quote.secid) as? Result.Ok)?.value
+                val detailResult = scanContext?.detail(this, h.quote.secid) ?: detail(h.quote.secid)
+                (detailResult as? Result.Ok)?.value
             } else null
             val base = Derived.of(h.quote, null, null)
             val merged = rowMap[h.quote.secid]?.let { row -> with(Screening) { row.toDerived(base) } } ?: base
-            val withFin = merged.withFundamentals(h.quote, rep, det)
+            val withFin = merged.withFundamentals(h.quote, repValue, det)
             // 逐只财报没取到的项，用整表快照补上（快照是季度级、与逐只同源同为东财口径）
             val b = finSnap[h.quote.secid]
             finChecked[h.quote.secid] = if (b == null) withFin else withFin.copy(
@@ -590,9 +617,13 @@ private suspend fun MarketRepository.applyRich(
         // 全市场整表一次翻页（最近两个年度），每只按"最近有分红的年度每股现金 / 现价"算；
         // 只在**真的启用了股息条件**时才拉，避免纯趋势预设白付 1~2 页请求。
         if (filter.dividendYield?.isEmpty == false) {
-            val divSnap = runCatching {
-                com.ceres.data.eastmoney.DividendSnapshot.loadCached()
-            }.getOrNull().let { if (it is Result.Ok) it.value else emptyMap() }
+            val divSnap = if (scanContext != null) {
+                scanContext.dividends()
+            } else {
+                runCatching {
+                    com.ceres.data.eastmoney.DividendSnapshot.loadCached()
+                }.getOrNull().let { if (it is Result.Ok) it.value else emptyMap() }
+            }
 
             if (divSnap.isNotEmpty()) {
                 var filled = 0
@@ -656,16 +687,18 @@ private suspend fun MarketRepository.applyRich(
         val startedAt = System.currentTimeMillis()
         QuantLive.start("确认主力资金", attempted.size)
         val flows: Map<String, FlowSnapshot> = try {
-            fetchFlows(attempted.map { it.quote.secid }, startedAt + CONFIRM_BUDGET_MS) { n ->
+            fetchFlows(attempted.map { it.quote.secid }, startedAt + CONFIRM_BUDGET_MS, { n ->
                 QuantLive.step(n)
-            }.first
+            }, scanContext).first
         } finally { QuantLive.clear() }
         hits = hits.mapNotNull { h ->
             val f = flows[h.quote.secid]
+            val fin = finChecked[h.quote.secid]
+            // 没有任何新确认材料的行直接复用上一轮命中（不再每行重判一次）。
+            if (f == null && fin == null) return@mapNotNull h
             val base = Derived.of(h.quote, null, f)
             val withRow = rowMap[h.quote.secid]?.let { row -> with(Screening) { row.toDerived(base) } } ?: base
             // 财务那次核对的结果必须叠加回来，否则资金条件一跑就把 ROE/股息率抹成缺失。
-            val fin = finChecked[h.quote.secid]
             val merged = if (fin == null) withRow else withRow.copy(
                 roe = fin.roe, dividendYield = fin.dividendYield,
                 ocfToProfit = fin.ocfToProfit, netProfit = fin.netProfit,
@@ -681,10 +714,8 @@ private suspend fun MarketRepository.applyRich(
                 "其余候选的资金条件未参与判定。"
         }
     }
-    // 没有资金条件时，财务核对的结果也要落进判定（否则 ROE 这些轴永远是 missing）。
-    if (!filter.hasFlowAxes && finChecked.isNotEmpty()) {
-        hits = hits.mapNotNull { h -> finChecked[h.quote.secid]?.let { d -> Screening.evaluate(filter, h.quote, d) } ?: h }
-    }
+    // 财务核对的结果在 `hasFundamentalAxes` 块末尾已经并回 hits 并重判过；
+    // 这里不再对同一批行重复 `Screening.evaluate`（旧版无资金条件时会重判第二遍）。
 
     // 这里以前无条件按 score 降序，把页面选的 SortKey 直接丢掉了 —— 点"涨幅"看到的是评分序，
     // 而评分高的往往集中在同几个热门板块，于是连"板块看起来太少"也是同一个根因的表现。
@@ -709,6 +740,9 @@ private suspend fun MarketRepository.applyRich(
         // A-03：口径是"粗筛候选池里有多少只有 PE"（PE 条件对 pe<=0 的票等于没判过），
         // 不再拿它跟命中数比较大小；文案已写明两个口径（见 ScanSummary 文本）。
         peCovered = if (filter.minPe != null || filter.maxPe != null) pool.count { it.pe > 0.0 } else 0,
+        derivedRows = if (derivedRowsFetched) allRows else emptyMap(),
+        derivedRowsFetched = derivedRowsFetched,
+        derivedRowsError = derivedRowsError,
     )
 }
 
@@ -758,24 +792,91 @@ internal fun isCapabilityError(raw: String?): Boolean {
 
 object QuantMemo {
 
-    private data class Entry(val at: Long, val result: QuantResult)
+    init {
+        // B6 CalcBudget 持有者：QuantMemo 被首次使用时挂到 UI 的 CALC 合成预算（B13）。
+        // 不直接调用 MemoryBudget.registerCalcBudget：那是单槽，会覆盖 UI 的 LayoutCacheBudget。
+        runCatching { com.ceres.ui.perf.UiMemoryHolders.addCalcHolder(QuantCalcBudget) }
+    }
+
+    private data class Entry(val at: Long, val result: QuantResult, val bytes: Long)
+
+    /** B6b：get 的返回形态；`stale=true` 时 [result] 的 note 已改写为旧盘口径（含数据时间）。 */
+    data class MemoHit(val result: QuantResult, val stale: Boolean, val at: Long)
+
+    private const val MAX_ENTRIES = 8
+    private const val DEFAULT_MAX_BYTES = 10L * 1024L * 1024L
 
     /** 探针可替换的时钟（生产就是 System.currentTimeMillis）。 */
     @Volatile
     var nowMs: () -> Long = { System.currentTimeMillis() }
 
-    private val map = object : LinkedHashMap<String, Entry>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?): Boolean = size > 8
-    }
+    /**
+     * B6b：派生矩阵版本序列。`DerivedMatrix` 重建后由调用方显式 [noteDerivedChanged]；
+     * 键里带 `VERSION:epoch`，矩阵换代后旧成品不复用。**不要放进 cachedRows()**：矩阵是懒加载的，
+     * 首次 `applyRich` 读盘会把 0→N，导致同一次 loadQuant 的前后键不一致（QuantFullSuite LONG 实测）。
+     */
+    @Volatile var derivedEpoch: Long = 0L; private set
+
+    /** 探针可缩小字节上限（0 = 默认 10MB），验证超限淘汰而不分配 10MB。 */
+    @Volatile var byteLimitForProbe: Long = 0L
+
+    @Volatile var staleHits: Int = 0; private set
+    @Volatile var lastStaleAgeMs: Long = 0; private set
+
+    private val lock = Any()
+    private val map = LinkedHashMap<String, Entry>(MAX_ENTRIES, 0.75f, true)
+    private var totalBytes: Long = 0L
 
     @Volatile var hits: Int = 0; private set
     @Volatile var misses: Int = 0; private set
     @Volatile var lastHitAgeMs: Long = 0; private set
 
+    private val revalidateScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val revalidating = ConcurrentHashMap<String, Job>()
 
-    fun keyOf(filter: ScreenFilter, sort: SortKey, weights: FactorWeights = QuantScore.MID): String =
-        com.ceres.ui.theme.DisplayPrefs.marketMode + "|" + filter.toString() + "|" + sort.name +
-            "|" + weights.label + "|" + LocalScreen.statusKey()
+    private fun limitBytes(): Long = byteLimitForProbe.takeIf { it > 0L } ?: DEFAULT_MAX_BYTES
+
+
+    fun keyOf(filter: ScreenFilter, sort: SortKey, weights: FactorWeights = QuantScore.MID): String {
+        val snapAt = runCatching { SnapshotBank.peekUsable()?.first?.at ?: 0L }.getOrDefault(0L)
+        val epoch = "${DerivedMatrix.VERSION}:$derivedEpoch"
+        return com.ceres.ui.theme.DisplayPrefs.marketMode + "|" + filter.toString() + "|" + sort.name +
+            "|" + weights.label + "|" + LocalScreen.statusKey() +
+            "|rev" + QuantSaved.LOGIC_REV + "|d$epoch|snap$snapAt"
+    }
+
+    private fun staleGraceMs(ttl: Long): Long = maxOf(ttl * 5L, 5 * 60_000L)
+
+    private fun staleResult(r: QuantResult, at: Long): QuantResult {
+        val note = r.note
+        if (note?.startsWith("旧盘快照") == true) return r
+        val t = Regex("(\\d{1,2}:\\d{2})\\s*落盘").find(note ?: "")?.groupValues?.getOrNull(1)
+            ?: quantHhmm(at)
+        val head = "旧盘快照 · " + (if (t != null) "数据时间 $t 落盘" else "数据时间未知") + "（后台刷新中）"
+        return r.copy(note = if (note.isNullOrBlank()) head else "$head · $note")
+    }
+
+    private fun estimateBytes(r: QuantResult): Long {
+        var n = 512L
+        n += r.quotes.size * 160L + r.hits.size * 96L
+        for (s in r.scores.values) {
+            n += 160L + s.families.size * 32L + s.effectiveWeights.size * 32L
+            n += s.points.size * 144L + s.reasons.sumOf { 32L + it.length * 2L }
+        }
+        n += r.aiVerdicts.size * 128L
+        n += (r.note?.length ?: 0) * 2L + (r.confirmNote?.length ?: 0) * 2L
+        n += r.weightsLabel.length * 2L + r.scan.missingAxes.sumOf { it.length * 2L }
+        return n
+    }
+
+    private fun trimLocked() {
+        while (map.isNotEmpty() && (map.size > MAX_ENTRIES || totalBytes > limitBytes())) {
+            val it = map.entries.iterator()
+            val eldest = it.next()
+            totalBytes -= eldest.value.bytes
+            it.remove()
+        }
+    }
 
     /** 与数据层 `screenMemoTtl()` 同口径：交易时段 60s，收盘后 600s。 */
     fun ttlMs(): Long {
@@ -785,24 +886,64 @@ object QuantMemo {
         return if (trading) 60_000L else 600_000L
     }
 
-    /** 取（尊重 TTL）。命中返回成品，未命中 null。 */
-    fun get(filter: ScreenFilter, sort: SortKey, weights: FactorWeights = QuantScore.MID): QuantResult? {
+    /**
+     * 取（尊重 TTL）。命中新鲜成品返回 result；未命中 null。
+     * B6b：过期但仍在 stale 宽限期内的条目走 [lookup] 的 stale 分支，不在这里返回旧值。
+     */
+    fun get(filter: ScreenFilter, sort: SortKey, weights: FactorWeights = QuantScore.MID): QuantResult? =
+        lookup(filter, sort, weights, allowStale = false)?.takeIf { !it.stale }?.result
+
+    /** B6b：统一查找（可返回 stale 旧值；旧值 note 已带「旧盘快照 … HH:mm 落盘」）。 */
+    fun lookup(
+        filter: ScreenFilter, sort: SortKey, weights: FactorWeights = QuantScore.MID,
+        allowStale: Boolean = false,
+    ): MemoHit? {
         val k = keyOf(filter, sort, weights)
-        val e = map[k] ?: run { misses++; return null }
-        val age = nowMs() - e.at
-        if (age > ttlMs()) { map.remove(k); misses++; return null }
-        hits++; lastHitAgeMs = age
-        return e.result
+        synchronized(lock) {
+            val e = map[k] ?: run { misses++; return null }
+            val age = nowMs() - e.at
+            val ttl = ttlMs()
+            if (age <= ttl) {
+                hits++; lastHitAgeMs = age
+                return MemoHit(e.result, stale = false, at = e.at)
+            }
+            if (allowStale && age <= ttl + staleGraceMs(ttl)) {
+                staleHits++; lastStaleAgeMs = age
+                return MemoHit(staleResult(e.result, e.at), stale = true, at = e.at)
+            }
+            if (age > ttl + staleGraceMs(ttl)) {
+                totalBytes -= e.bytes
+                map.remove(k)
+            }
+            misses++
+            return null
+        }
     }
 
     fun put(filter: ScreenFilter, sort: SortKey, result: QuantResult, weights: FactorWeights = QuantScore.MID) {
         putComputed(keyOf(filter, sort, weights), result)
     }
 
-    internal fun putComputed(key: String, result: QuantResult) { map[key] = Entry(nowMs(), result) }
+    internal fun putComputed(key: String, result: QuantResult) {
+        val bytes = estimateBytes(result)
+        synchronized(lock) {
+            map.remove(key)?.let { totalBytes -= it.bytes }
+            if (bytes > limitBytes()) return
+            map[key] = Entry(nowMs(), result, bytes)
+            totalBytes += bytes
+            trimLocked()
+        }
+    }
 
     /** 探针用：清空（等价"冷启动"）。 */
-    fun clear() { map.clear(); hits = 0; misses = 0; lastHitAgeMs = 0 }
+    fun clear() {
+        synchronized(lock) {
+            map.clear(); totalBytes = 0L
+            hits = 0; misses = 0; lastHitAgeMs = 0; staleHits = 0; lastStaleAgeMs = 0
+        }
+        revalidating.values.forEach { it.cancel() }
+        revalidating.clear()
+    }
 
     /**
      * 外部写入（备份恢复）后必须清成品：池子/简报/跑批换了，成品就是"用旧数据算出来的命中"，
@@ -812,10 +953,113 @@ object QuantMemo {
 
     /** 手动「重新筛选」用：把这条条件的旧成品踢掉，强制重算（不然 TTL 内点了没反应）。 */
     fun evict(filter: ScreenFilter, sort: SortKey, weights: FactorWeights = QuantScore.MID) {
-        map.remove(keyOf(filter, sort, weights))
+        synchronized(lock) { map.remove(keyOf(filter, sort, weights))?.let { totalBytes -= it.bytes } }
     }
 
-    fun line(): String = "量化成品记忆：命中 $hits / 未命中 $misses · ${map.size} 条 · TTL ${ttlMs() / 1000}s"
+    /** 派生矩阵安装/重建后调用：清成品并让键换代。 */
+    fun noteDerivedChanged(epoch: Long = derivedEpoch + 1L) {
+        if (epoch != derivedEpoch) {
+            derivedEpoch = epoch
+            clear()
+        }
+    }
+
+    /**
+     * B6b SWR：后台按原 loadQuant 路径刷新；同一键单飞。刷新失败保留旧条目（下次仍可
+     * 以旧盘口径返回），刷新成功由 loadQuant 正常写回新鲜成品。
+     */
+    internal fun revalidate(repo: MarketRepository, filter: ScreenFilter, sort: SortKey, weights: FactorWeights) {
+        val key = keyOf(filter, sort, weights)
+        if (revalidating.containsKey(key)) return
+        // LAZY：先登记再启动，避免极快完成时 finally 先 remove、putIfAbsent 又把已完成 job 写回。
+        val job = revalidateScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                runCatching {
+                    loadQuant(repo, filter, sort, weights, force = false, allowStale = false)
+                }
+            } finally {
+                revalidating.remove(key)
+            }
+        }
+        val prev = revalidating.putIfAbsent(key, job)
+        if (prev != null) {
+            job.cancel()
+        } else {
+            job.start()
+        }
+    }
+
+    /** 探针等待 SWR 后台刷新用。 */
+    fun revalidatingCount(): Int = revalidating.size
+
+    fun line(): String =
+        synchronized(lock) {
+            "量化成品记忆：命中 $hits / 未命中 $misses / 旧值 $staleHits · ${map.size} 条 · " +
+                "${totalBytes / 1024}KB/${limitBytes() / 1024}KB · TTL ${ttlMs() / 1000}s"
+        }
+
+    // ---- B6 CalcBudget 接入（供 QuantCalcBudget / UiMemoryHolders 调用） ----
+
+    internal fun usedBytesForHolder(): Long = synchronized(lock) { totalBytes }
+
+    /** 供 CALC 水位按字节裁剪：按 LRU 从头淘汰到 totalBytes <= maxBytes，返回淘汰条数。 */
+    internal fun trimToForHolder(maxBytes: Long): Int {
+        val limit = maxBytes.coerceAtLeast(0L)
+        return synchronized(lock) {
+            var removed = 0
+            while (map.isNotEmpty() && totalBytes > limit) {
+                val it = map.entries.iterator()
+                val eldest = it.next()
+                totalBytes -= eldest.value.bytes
+                it.remove()
+                removed++
+            }
+            removed
+        }
+    }
+
+    /** 供 CALC 清空：只释放内存条目，不重置命中/未命中统计；返回清掉的条数。 */
+    internal fun clearForHolder(): Int {
+        val removed = synchronized(lock) {
+            val n = map.size
+            map.clear()
+            totalBytes = 0L
+            n
+        }
+        revalidating.values.forEach { it.cancel() }
+        revalidating.clear()
+        return removed
+    }
+}
+
+/**
+ * B6（QuantMemo + QuantSaved 明细口径）的 [MemoryBudget.CalcBudget] 持有者。
+ *
+ * - 内存：QuantMemo 的成品条目（含 families/points 打分明细，见 [QuantMemo.estimateBytes]）按
+ *   `totalBytes` 统计；`trimTo` 按 LRU 淘汰，`clear` 只清内存，**绝不删盘**。
+ * - QuantSaved：成品明细落盘是磁盘缓存，不是常驻堆内存，`residentBytesForHolder()` 为 0；
+ *   其内存态对象由 QuantOnePage 的 rememberData/页面生命周期持有（A-02/A-04），不在这里重复计入。
+ *   磁盘清理由 [QuantSaved.clear] 单独负责，CALC 800MB 档不碰磁盘。
+ */
+object QuantCalcBudget : com.ceres.data.perf.MemoryBudget.CalcBudget {
+    init {
+        runCatching { com.ceres.ui.perf.UiMemoryHolders.addCalcHolder(this) }
+    }
+
+    override fun usedBytes(): Long =
+        QuantMemo.usedBytesForHolder() + QuantSaved.residentBytesForHolder()
+
+    override fun trimTo(bytes: Long): Int {
+        val target = bytes.coerceAtLeast(0L)
+        val saved = QuantSaved.residentBytesForHolder()
+        val memoTarget = (target - saved).coerceAtLeast(0L)
+        var removed = QuantMemo.trimToForHolder(memoTarget)
+        removed += QuantSaved.trimToForHolder(target)
+        return removed
+    }
+
+    override fun clear(): Int =
+        QuantMemo.clearForHolder() + QuantSaved.clearForHolder()
 }
 
 suspend fun loadQuant(
@@ -831,6 +1075,10 @@ suspend fun loadQuant(
     universe: List<String>? = null,
 
     force: Boolean = false,
+    /** B1：同页多预设共享的一次扫描句柄；null = 旧独立入口（每个 preset 自己 screenEx）。 */
+    scanContext: QuantScanContext? = null,
+    /** B6b：是否允许把过期但仍在宽限期的旧成品以 stale（旧盘口径）返回并后台刷新。 */
+    allowStale: Boolean = true,
 ): Result<QuantResult> {
     // 定了候选集就不走成品记忆：`QuantMemo` 的键是 (条件, 排序, 权重)，它分不出
     // "全市场扫来的"与"自选池里的"，混用会把一边的结论固化成另一边的。
@@ -844,13 +1092,21 @@ suspend fun loadQuant(
     // 踢成品记忆必须用**原键**（不带 nonce）：QuantMemo 的键含 `filter.toString()`，
     // 用带 nonce 的 f 去 evict 会踢不到旧条目。
     val resultKey = QuantMemo.keyOf(filter, sort, weights)
-    if (force) QuantMemo.evict(filter, sort, weights) else
-        QuantMemo.get(f, sort, weights)?.let { return Result.Ok(it) }
+    if (force) QuantMemo.evict(filter, sort, weights) else {
+        val hit = QuantMemo.lookup(f, sort, weights, allowStale = allowStale)
+        if (hit != null) {
+            if (!hit.stale) return Result.Ok(hit.result)
+            // B6b SWR：旧值先返回（note 已改写为「旧盘快照 … HH:mm 落盘（后台刷新中）」，
+            // UI 由 B6a 的 stale 标记/数据时间显眼展示），后台按原路径刷新同一键。
+            QuantMemo.revalidate(repo, filter, sort, weights)
+            return Result.Ok(hit.result)
+        }
+    }
     // 成品记忆命中 → **连 applyRich 都不跑**（这是"点进去不再重扫"的关键，不只是省网络）
     // 派生矩阵就绪度：读一次随结果返回（三档共用一个页面，各读一次口径会不一致）
     val derivedReady: com.ceres.data.localdb.DerivedMatrix.Ready? =
         runCatching { repo.derivedStatus() }.getOrNull()?.let { r -> if (r is Result.Ok) r.value else null }
-    val fresh = loadQuantFresh(repo, f, sort)
+    val fresh = loadQuantFresh(repo, f, sort, scanContext = scanContext)
     val ok = fresh as? Result.Ok
     if (ok == null || ok.value.loading) return fresh
     // v2 打分：**一次算这一批**，所以分位是横截面的（换一批候选分数会变，这是设计而非 bug，
@@ -866,7 +1122,11 @@ suspend fun loadQuant(
     // 截断到 `filter.limit`（量化面板传 60）的展示子集，命中 73 只时多出的 13 只不在打分批次里
     // → `scores[secid]` 为空 → UI 回退 v1 满足度（命中行恒 100）→ 全印「100 分」（2026-12-19 实测）。
     val scoreQuotes = ok.value.hits.map { it.quote }.ifEmpty { ok.value.quotes }
-    val scored = scoreBatchFor(repo, scoreQuotes, weights)
+    // B7：applyRich 已读过的派生行直接传给打分，避免同页二次读/二次扫描。
+    val scored = scoreBatchFor(
+        repo, scoreQuotes, weights,
+        ok.value.scoreDerivedRows, ok.value.scoreDerivedError, scanContext = scanContext,
+    )
     // 出图专用兜底（真机恒 false）：Mock 仓库拿不到派生量时，用样张让"评分列/口径行"能渲出来。
     // 触发条件不是 isEmpty：真实路径在 Mock 下会产出一批 total=null 的 ItemScore（派生量全缺），
     // 那也算"什么都没算出来"，样张必须接管，否则出图页上只会印「评分 — 覆盖 0/24」。
@@ -913,9 +1173,12 @@ suspend fun loadQuantSafe(
     timeoutMs: Long = 25_000L,
     universe: List<String>? = null,
     force: Boolean = false,
+    scanContext: QuantScanContext? = null,
 ): Result<QuantResult> {
     val out = try {
-        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { loadQuant(repo, filter, sort, weights, universe, force) }
+        kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+            loadQuant(repo, filter, sort, weights, universe, force, scanContext)
+        }
     } catch (t: Throwable) {
         return Result.Ok(
             warmingQuant() ?: failedQuant("筛选过程出错：" + (t.message ?: t.javaClass.simpleName)),
@@ -933,6 +1196,78 @@ suspend fun loadQuantSafe(
         is Result.Err -> Result.Ok(
             warmingQuant(out.message) ?: failedQuant(out.message),
         )
+    }
+}
+
+/**
+ * B1：**一页多预设**入口。面板条件 `panel` 只粗筛一次（`screenEx(panel)` 不截断），
+ * 得到的 `C_panel` 放进本次扫描的 [QuantScanContext]；每个 preset 只在 `C_panel` 上做
+ * `rowsFor(effective)` 精确粗筛，并共享按 secid 成功缓存的确认材料。
+ *
+ * - 每个 preset 仍独立走过滤、富判、打分与 `QuantMemo`（最终 `ScreenResult/QuantResult` 不缓存）；
+ * - `effective.suspended != Tri.ANY` 的 preset 不复用 `C_panel`（停牌票可能不在 ANY 面板里），
+ *   回退到独立粗筛；
+ * - 句柄只活在本次调用内，不注册任何进程级表，随返回释放。
+ *
+ * 返回顺序与 [presets] 一致：(preset.name, result)。调用方（页面）只在这一次扫描内合并结果。
+ */
+suspend fun loadQuantPage(
+    repo: MarketRepository,
+    panel: ScreenFilter,
+    presets: List<Strategy>,
+    sort: SortKey,
+    weights: FactorWeights = QuantScore.MID,
+    timeoutMs: Long = 25_000L,
+    force: Boolean = false,
+): List<Pair<String, Result<QuantResult>>> {
+    if (presets.isEmpty()) return emptyList()
+    val effective = presets.map { it.name to panelWithPreset(panel, it.filter, 60) }
+    // 面板粗筛是超集，**不能用 limit=60 截断**（会把排在后半的 preset 候选静默漏掉）。
+    val panelFilter = if (force) {
+        panel.copy(limit = Int.MAX_VALUE, nonce = System.currentTimeMillis())
+    } else panel.copy(limit = Int.MAX_VALUE)
+    var ex = repo.screenEx(panelFilter)
+    if (ex is Result.Err) {
+        kotlinx.coroutines.delay(700)
+        ex = repo.screenEx(panelFilter)
+    }
+    val ok0 = ex as? Result.Ok
+    if (ok0 == null) {
+        val err = ex.errorOrNull() ?: "筛选未返回可用结果"
+        val failure: Result<QuantResult> = if (isCapabilityError(err)) {
+            Result.Ok(
+                QuantResult(
+                    quotes = emptyList(),
+                    source = QuantSource.NONE,
+                    note = "该市场不支持条件筛选：全市场快照只有 A 股有数据源，这里不显示 0 命中。",
+                    capabilityMissing = true,
+                    scan = ScanSummary(),
+                    loading = false,
+                )
+            )
+        } else {
+            Result.Ok(warmingQuant(err) ?: failedQuant(err))
+        }
+        return effective.map { it.first to failure }
+    }
+    val statusKey = LocalScreen.statusKey()
+    val snapAt = runCatching { SnapshotBank.peekUsable()?.first?.at ?: 0L }.getOrDefault(0L)
+    val ctx = QuantScanContext.open(panelFilter, ok0.value, statusKey, snapAt)
+    return coroutineScope {
+        effective.map { (name, f) ->
+            async {
+                val res = if (f.suspended == Tri.ANY) {
+                    loadQuantSafe(
+                        repo, f, sort, weights,
+                        timeoutMs = timeoutMs, force = force, scanContext = ctx,
+                    )
+                } else {
+                    // 停牌口径不是 ANY：C_panel 只按 ANY 过滤，不能复用，走自己的粗筛。
+                    loadQuantSafe(repo, f, sort, weights, timeoutMs = timeoutMs, force = force)
+                }
+                name to res
+            }
+        }.awaitAll()
     }
 }
 
@@ -1010,8 +1345,7 @@ private suspend fun loadQuantUniverse(
         )
     }
     val rich = repo.applyRich(filter, sortByKey(rows, sort), sort)
-    return Result.Ok(
-        QuantResult(
+    val uq = QuantResult(
             quotes = rich.quotes,
             source = QuantSource.SCREEN,
             note = "只在自选池 ${universe.size} 只里筛（不扫全市场）",
@@ -1034,7 +1368,11 @@ private suspend fun loadQuantUniverse(
             hits = rich.hits,
             confirmNote = rich.note,
         )
-    )
+    if (rich.derivedRowsFetched) {
+        uq.scoreDerivedRows = rich.derivedRows
+        uq.scoreDerivedError = rich.derivedRowsError
+    }
+    return Result.Ok(uq)
 }
 
 /** 真正去算的那一段（`loadQuant` 的记忆未命中时才走这里）。 */
@@ -1043,8 +1381,19 @@ suspend fun loadQuantFresh(
     filter: ScreenFilter,
     sort: SortKey,
     universe: List<String>? = null,
+    scanContext: QuantScanContext? = null,
 ): Result<QuantResult> {
     if (universe != null) return loadQuantUniverse(repo, filter, sort, universe)
+    val screen: ScreenResult
+    val screenRows: List<Quote>
+    if (scanContext != null) {
+        if (scanContext.statusKey != LocalScreen.statusKey()) {
+            return Result.Err("筛选期间市场或交易状态已更新，请重新筛选")
+        }
+        // B1：C_panel 只由页首页面探一次；preset 仅在 C_panel 上做自己的精确粗筛，不再各自调用数据层。
+        screen = scanContext.panelScreen
+        screenRows = scanContext.rowsFor(filter)
+    } else {
 
 
 
@@ -1073,7 +1422,9 @@ suspend fun loadQuantFresh(
         }
         return Result.Err(err)
     }
-    val screen = ok0.value
+        screen = ok0.value
+        screenRows = screen.quotes
+    }
     // 扫没扫全**问数据层的正面字段**，不从 `note == null` 反推（2026-11-28）：
     // `scannedFull` 默认 false = 不敢说，界面按取样处理（宁可说小，不许说大）。
     val screenFull: Boolean = screen.scannedFull
@@ -1093,7 +1444,7 @@ suspend fun loadQuantFresh(
             if (financeBlocked) append("；当前条件用了这些轴，命中数（尤其 0）不代表市场没有符合条件的标的")
         }
     } else null
-    val rows = screen.quotes.filter { it.isTradableStock(filter.suspended) }
+    val rows = screenRows.filter { it.isTradableStock(filter.suspended) }
     if (rows.isEmpty()) {
         // 全市场扫过、确实没有符合条件的票：来源仍是 SCREEN，不是降级、也不印"取样"。
         // 但财务未备齐且条件用到财务/估值轴时，0 命中**不是**市场结论（`financeBlocked`）。
@@ -1115,9 +1466,8 @@ suspend fun loadQuantFresh(
         )
     }
     // 富条件：旧轴数据层已筛过（本地全市场判据），新轴/打分/理由在这里补（见 applyRich）
-    val rich = repo.applyRich(filter, sortByKey(rows, sort), sort)
-    return Result.Ok(
-        QuantResult(
+    val rich = repo.applyRich(filter, sortByKey(rows, sort), sort, scanContext)
+    val qr = QuantResult(
             quotes = rich.quotes,
             source = QuantSource.SCREEN,
             // `rich.note` **只进 confirmNote**，不再同时拼进 note（2026-12-05 修）：
@@ -1148,7 +1498,11 @@ suspend fun loadQuantFresh(
             financeMissing = financeMissing,
             financeBlocked = financeBlocked,
         )
-    )
+    if (rich.derivedRowsFetched) {
+        qr.scoreDerivedRows = rich.derivedRows
+        qr.scoreDerivedError = rich.derivedRowsError
+    }
+    return Result.Ok(qr)
 }
 
 /** B 层「冷票本地补算」一次最多补多少只（只补已是命中的票，不扫全市场）。 */

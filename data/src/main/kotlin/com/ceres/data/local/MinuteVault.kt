@@ -1,4 +1,5 @@
 package com.ceres.data.local
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Bar
 import com.ceres.data.TrendPoint
@@ -540,11 +541,11 @@ class MinuteVault(
             f.readLines().drop(1).mapNotNull { row ->
                 val c = row.split('\t')
                 if (c.size < 7) null else Bar(
-                    c[0], c[1].toDoubleOrNull() ?: return@mapNotNull null,
-                    c[2].toDoubleOrNull() ?: return@mapNotNull null,
-                    c[3].toDoubleOrNull() ?: return@mapNotNull null,
-                    c[4].toDoubleOrNull() ?: return@mapNotNull null,
-                    c[5].toDoubleOrNull() ?: 0.0, c[6].toDoubleOrNull() ?: 0.0,
+                    c[0], FastDouble.parse(c[1]) ?: return@mapNotNull null,
+                    FastDouble.parse(c[2]) ?: return@mapNotNull null,
+                    FastDouble.parse(c[3]) ?: return@mapNotNull null,
+                    FastDouble.parse(c[4]) ?: return@mapNotNull null,
+                    FastDouble.parse(c[5]) ?: 0.0, FastDouble.parse(c[6]) ?: 0.0,
                     volumeUnit = com.ceres.data.VolumeUnit.HANDS, // B11：A 股/转债/期货这条腿本来就是手
                 )
             }

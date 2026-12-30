@@ -1,4 +1,5 @@
 package com.ceres.data.tdx
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.diag.RuntimeLog
 import java.io.File
@@ -29,15 +30,15 @@ internal class ScanSnapshotStore(private val dir: File) {
                     TdxCatRow(
                         market = c[0].toIntOrNull() ?: continue,
                         code = c[1],
-                        price = c[2].toDoubleOrNull() ?: continue,
-                        prevClose = c[3].toDoubleOrNull() ?: continue,
-                        open = c[4].toDoubleOrNull() ?: continue,
-                        high = c[5].toDoubleOrNull() ?: continue,
-                        low = c[6].toDoubleOrNull() ?: continue,
+                        price = FastDouble.parse(c[2]) ?: continue,
+                        prevClose = FastDouble.parse(c[3]) ?: continue,
+                        open = FastDouble.parse(c[4]) ?: continue,
+                        high = FastDouble.parse(c[5]) ?: continue,
+                        low = FastDouble.parse(c[6]) ?: continue,
                         timeRaw = c[7].toIntOrNull() ?: 0,
                         volumeLots = c[8].toLongOrNull() ?: 0L,
                         currentLots = c[9].toLongOrNull() ?: 0L,
-                        amount = c[10].toDoubleOrNull() ?: 0.0,
+                        amount = FastDouble.parse(c[10]) ?: 0.0,
                     )
                 )
             }

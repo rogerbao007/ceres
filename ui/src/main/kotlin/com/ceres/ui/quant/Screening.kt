@@ -147,6 +147,20 @@ data class Derived(
 /** 判定结果的两半：命中与否 + 打分。 */
 object Screening {
 
+    /** B2 探针计数：批量判定 / 单行判定的调用次数。生产只增不减，探针可重置。 */
+    @Volatile
+    var evaluateAllCallsForProbe: Int = 0
+        private set
+
+    @Volatile
+    var evaluateCallsForProbe: Int = 0
+        private set
+
+    fun resetProbeCounters() {
+        evaluateAllCallsForProbe = 0
+        evaluateCallsForProbe = 0
+    }
+
     /** A 股涨停幅度（只用于文案，判定用 [Derived.LIMIT_UP_PCT]）。 */
     private const val ST_PREFIX = "ST"
 
@@ -186,6 +200,7 @@ object Screening {
      * `NumCond.missing` 设成 [Missing.REQUIRE]，那样缺数据会直接判 false。
      */
     fun evaluate(filter: ScreenFilter, quote: Quote, d: Derived): ScreenHit? {
+        evaluateCallsForProbe++
         val reasons = ArrayList<String>(8)
         val missing = ArrayList<String>(4)
         var earned = 0
@@ -313,9 +328,12 @@ object Screening {
         quotes: List<Quote>,
         order: Comparator<ScreenHit>? = null,
         derived: (Quote) -> Derived = { Derived.EMPTY },
-    ): List<ScreenHit> = quotes
-        .mapNotNull { evaluate(filter, it, derived(it)) }
-        .sortedWith(order ?: compareByDescending<ScreenHit> { it.score }.thenByDescending { it.quote.pct })
+    ): List<ScreenHit> {
+        evaluateAllCallsForProbe++
+        return quotes
+            .mapNotNull { evaluate(filter, it, derived(it)) }
+            .sortedWith(order ?: compareByDescending<ScreenHit> { it.score }.thenByDescending { it.quote.pct })
+    }
 
     /** 二次确认：主力/5 分钟流入这类"每只都要打一次接口"的轴，只对候选前 N 只做。 */
     fun confirmFlow(filter: ScreenFilter, hits: List<ScreenHit>, limit: Int = confirmLimit(filter.limit)): List<ScreenHit> {

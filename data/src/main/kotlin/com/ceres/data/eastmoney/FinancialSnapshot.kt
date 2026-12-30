@@ -1,4 +1,5 @@
 package com.ceres.data.eastmoney
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Json
 import com.ceres.data.JsonValue
@@ -148,5 +149,5 @@ internal object FinancialSnapshot {
     }
 
     private fun dbl(r: JsonValue, key: String): Double? =
-        r.get(key)?.asStringOrNull()?.trim()?.toDoubleOrNull()
+        FastDouble.parse(r.get(key)?.asStringOrNull()?.trim())
 }

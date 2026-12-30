@@ -1,4 +1,5 @@
 package com.ceres.data.baostock
+import com.ceres.data.units.FastDouble
 
 /**
  * 复权因子（`query_adjust_factor`）—— 用它把"复权基准是否变化"从**猜**变成**判定**。
@@ -59,9 +60,9 @@ object BaostockFactors {
             Entry(
                 code = r[idx[0]].trim(),
                 dividOperateDate = date.substring(0, 10),
-                foreFactor = r[idx[2]].toDoubleOrNull() ?: 0.0,
-                backFactor = r[idx[3]].toDoubleOrNull() ?: 0.0,
-                factor = r[idx[4]].toDoubleOrNull() ?: 0.0,
+                foreFactor = FastDouble.parse(r[idx[2]]) ?: 0.0,
+                backFactor = FastDouble.parse(r[idx[3]]) ?: 0.0,
+                factor = FastDouble.parse(r[idx[4]]) ?: 0.0,
             )
         }.sortedBy { it.dividOperateDate }
     }

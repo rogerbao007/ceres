@@ -1,4 +1,5 @@
 package com.ceres.data.ths
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Json
 import com.ceres.data.JsonValue
@@ -90,7 +91,7 @@ object ThsTrends {
         val node = (json[sym] as? JsonValue.Obj) ?: (json["data"] as? JsonValue.Obj)
         val raw = node?.str("data", "") ?: ""
         if (raw.isEmpty()) return Result.Err("同花顺分时没有数据（$sym）")
-        val prev = node?.str("pre", "")?.toDoubleOrNull() ?: 0.0
+        val prev = FastDouble.parse(node?.str("pre", "")) ?: 0.0
 
         // 这条接口叫 `last.js` —— 它给的是"最近一个有数据的交易日"，**盘前（09:15 之前）就是昨天**，
 
@@ -179,10 +180,10 @@ object ThsTrends {
             if (c.size < 5) continue
             val hm = c[0].trim()
             if (hm.length != 4) continue
-            val price = c[1].toDoubleOrNull() ?: continue
-            val amount = c[2].toDoubleOrNull() ?: 0.0
-            val avg = c[3].toDoubleOrNull() ?: price
-            val vol = c[4].toDoubleOrNull() ?: 0.0
+            val price = FastDouble.parse(c[1]) ?: continue
+            val amount = FastDouble.parse(c[2]) ?: 0.0
+            val avg = FastDouble.parse(c[3]) ?: price
+            val vol = FastDouble.parse(c[4]) ?: 0.0
             rows.add(Row(hm, price, amount, avg, vol))
         }
         if (rows.isEmpty()) return Result.Err("同花顺分时解析为空")

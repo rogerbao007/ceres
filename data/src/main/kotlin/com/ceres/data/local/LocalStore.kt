@@ -1,4 +1,5 @@
 package com.ceres.data.local
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Bar
 import com.ceres.data.CacheCodecs
@@ -112,7 +113,7 @@ class LocalStore(
                 shards.remove(m.shard)
                 symbols.entries.removeAll { it.value == m.shard }
                 barWide.entries.removeAll { it.value == m.shard }
-                synchronized(decoded) { decoded.remove(m.shard) }
+                invalidateDecoded(m.shard)
                 removed++
             }
         }
@@ -169,13 +170,22 @@ class LocalStore(
     /** 盘上分时的短时内存缓存（见 [cachedTrends] 的注释）。 */
     private val trendsMem = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<TrendPoint>>>()
 
+    /** 分片磁盘读取计数（探针判据：纯内存入口不得让它增加）。 */
+    private val diskReads = AtomicLong()
+
     /** 盘上分时缓存多久：3 秒。够挡住"一帧问一次"，又不至于让新落盘的分时看不见。 */
     private val TRENDS_MEM_TTL_MS = 3_000L
 
-    private val decoded = object : LinkedHashMap<String, Any>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Any>?): Boolean =
-            size > DECODE_CACHE
-    }
+    /**
+     * B5：解码缓存改为**字节预算 LRU**（起始 16MB，硬上限 24MB），同时保留 96 条计数上限。
+     * 键仍是分片名（或 `detail:$secid`）；写盘/删除/淘汰时按分片名 `invalidateDecoded` 逐项失效。
+     */
+    private val decoded = LinkedHashMap<String, Any>(32, 0.75f, true)
+    private var decodedBytes: Long = 0L
+    private var decodedBudget: Long = DECODED_BUDGET_BYTES
+    private val decodedHits = AtomicLong()
+    private val decodedMisses = AtomicLong()
+    private val decodedEvictions = AtomicLong()
 
 
     private val mainHop: java.util.concurrent.ExecutorService? by lazy {
@@ -299,6 +309,7 @@ class LocalStore(
             append(profileToLine(detail.profile))
         }
         writeShard("detail:" + detail.quote.secid, listOf("d|" + detail.quote.secid), body, System.currentTimeMillis())
+        putDecoded("detail:" + detail.quote.secid, detail)
     }
 
     // ------------------------------------------------------------------ 详情分片的字段编解码
@@ -383,7 +394,7 @@ class LocalStore(
         if (v2 && lines.size >= base + 7) {
             val d = lines[base + 5].split('\t')
             if (d.size >= 3) {
-                dps = d[0].toDoubleOrNull() ?: 0.0
+                dps = FastDouble.parse(d[0]) ?: 0.0
                 year = d[1].toIntOrNull() ?: 0
                 known = d[2] == "1"
             }
@@ -438,7 +449,7 @@ class LocalStore(
             // 同一个分片被重写（新分时/新 K 线）后，解码缓存必须失效：
             // `decodeDirect`/`decode` 按分片名缓存解码结果、写盘时不清 → `cachedTrends` 永远
 
-            synchronized(decoded) { decoded.remove(shard) }
+        invalidateDecoded(shard)
             val ti = shard.substringAfterLast('/').indexOf("trends:")
             if (ti >= 0) {
                 val p = shard.substring(shard.length - shard.substringAfterLast('/').length + ti).split(':')
@@ -567,6 +578,24 @@ class LocalStore(
         return out
     }
 
+    /**
+     * A-13a：分时的**纯内存**读取入口（组合期 / 主线程同步调用）。
+     *
+     * 只查 `mergedMem`（1s 合并缓存）与 `trendsMem`（3s 盘上分时缓存），不读盘、不解码、
+     * 不碰分钟库 vault（vault.read 是 15–20ms 的磁盘读）。未命中返回空表；调用方在
+     * suspend block 里再走 [cachedTrends] 做磁盘补齐，随后这里即可命中内存结果。
+     */
+    fun cachedTrendsMemory(secid: String, days: Int = 1): List<TrendPoint> {
+        val memKey = secid + ":" + days
+        val now = System.currentTimeMillis()
+        mergedMem["merged:" + memKey]?.takeIf { now - it.first <= 1_000L }?.let { return it.second }
+        trendsMem[memKey]?.takeIf { now - it.first <= TRENDS_MEM_TTL_MS }?.let { return it.second }
+        return emptyList()
+    }
+
+    /** A-13a 探针：实际 readText 的分片读取次数（仅磁盘路径递增）。 */
+    fun diskReadCount(): Long = diskReads.get()
+
     /** 这条曲线此刻是否还在变（决定能不能用盘上那份旧分时）。 */
     private fun isTrending(days: Int): Boolean {
         if (days != 1) return false
@@ -649,7 +678,7 @@ class LocalStore(
             if (runCatching { m.file.delete() }.getOrDefault(false)) {
                 bytes.addAndGet(-len)
                 shards.remove(m.shard)
-                synchronized(decoded) { decoded.remove(m.shard) }
+                invalidateDecoded(m.shard)
                 removed++
             }
         }
@@ -664,9 +693,15 @@ class LocalStore(
      * （资讯、盘口缺失，[StockDetail] 里给空值 —— 界面先有内容，网络回来再补）。
      */
     fun cachedDetail(secid: String): StockDetail? {
+        val cacheKey = "detail:$secid"
+        decodedGet<StockDetail>(cacheKey)?.let {
+            hits.incrementAndGet()
+            return it
+        }
         // 直读优先：分片名可从 secid 推出来，不需要索引
         readShardDirect("detail:$secid")?.let { raw ->
             parseDetailPayload(raw)?.let {
+                putDecoded(cacheKey, it)
                 hits.incrementAndGet()
                 return it
             }
@@ -675,6 +710,7 @@ class LocalStore(
         symbols["d|" + secid]?.let { shard ->
             val raw = readShard(shard) ?: return@let
             parseDetailPayload(raw)?.let {
+                putDecoded(cacheKey, it)
                 hits.incrementAndGet()
                 return it
             }
@@ -720,7 +756,7 @@ class LocalStore(
         }
         val text = CacheCodecs.quotes.encode(merged.values.toList())
         fileFor(sign)?.writeText(HEADER + "\n" + sign + "\n" + at + "\n" + text, Charsets.UTF_8)
-        synchronized(decoded) { decoded.remove(sign) }
+        invalidateDecoded(sign)
     }
 
     /** 后台把索引加载好（首帧只靠直读，索引是给统计/淘汰/转债全表用的）。 */
@@ -746,8 +782,11 @@ class LocalStore(
         val cap = String.format(Locale.US, "%.0f", budget / 1048576.0)
         val total = hits.get() + misses.get()
         val rate = if (total == 0L) "0.0%" else String.format(Locale.US, "%.1f%%", hits.get() * 100.0 / total)
+        val dmb = String.format(Locale.US, "%.1f", decodedCacheBytes() / 1048576.0)
         return "本地库：已用 $mb MB / 上限 $cap MB · 分片 $indexShards 个 · 符号 ${symbols.size} 条" +
             " · 命中 ${hits.get()} 未命中 ${misses.get()}（$rate）· 写 ${writes.get()} 次" +
+            " · 解码缓存 $dmb MB/${decodedCacheSize()} 条（命中 ${decodedHits.get()} 未命中 ${decodedMisses.get()}" +
+            " 淘汰 ${decodedEvictions.get()} · 读盘 ${diskReads.get()}）" +
             " · 索引 ${if (indexLoadMs < 0) "未加载" else "${indexLoadMs}ms"}" +
             if (indexRebuilt) "（扫目录重建）" else ""
     }
@@ -764,7 +803,7 @@ class LocalStore(
         symbols.clear()
         trendsMem.clear()
         mergedMem.clear()
-        synchronized(decoded) { decoded.clear() }
+        clearDecoded()
         bytes.set(0)
         indexFile().delete()
         return freed
@@ -780,7 +819,8 @@ class LocalStore(
     fun dropDecodedCache(): Int {
         synchronized(decoded) {
             val n = decoded.size
-            decoded.clear()
+            if (n > 0) decodedEvictions.addAndGet(n.toLong())
+            clearDecodedLocked()
             return n
         }
     }
@@ -792,13 +832,91 @@ class LocalStore(
         shards.clear()
         symbols.clear()
         barWide.clear()
-        synchronized(decoded) { decoded.clear() }
+        clearDecoded()
         indexLoaded.set(false)
         indexLoadMs = -1
         return n
     }
 
     fun decodedCacheSize(): Int = synchronized(decoded) { decoded.size }
+
+    /** B5 探针/账本：解码缓存当前估算字节。 */
+    fun decodedCacheBytes(): Long = synchronized(decoded) { decodedBytes }
+
+    fun decodedHits(): Long = decodedHits.get()
+    fun decodedMisses(): Long = decodedMisses.get()
+    fun decodedEvictions(): Long = decodedEvictions.get()
+
+    /** 探针用：缩小预算以验证 LRU 字节上限（不越过 24MB 硬上限）。 */
+    fun setDecodedBudgetForProbe(bytes: Long) {
+        synchronized(decoded) {
+            decodedBudget = bytes.coerceIn(0L, DECODED_HARD_CAP_BYTES)
+            trimDecodedLocked()
+        }
+    }
+
+    internal fun decodedBudgetForProbe(): Long = synchronized(decoded) { decodedBudget }
+
+    private fun estimateDecodedBytes(v: Any): Long = when (v) {
+        is StockDetail -> 2_048L + v.trends.size * 200L + v.bars.size * 160L +
+            v.news.size * 320L + 320L
+        is List<*> -> {
+            val n = v.size.toLong()
+            when (v.firstOrNull()) {
+                is TrendPoint -> 64L + n * 200L
+                is Quote -> 64L + n * 320L
+                is Bar -> 64L + n * 160L
+                else -> 64L + n * 160L
+            }
+        }
+        is Map<*, *> -> 64L + v.size * 128L
+        else -> 512L
+    }
+
+    private fun invalidateDecoded(shard: String) {
+        synchronized(decoded) {
+            decoded.remove(shard)?.let { decodedBytes -= estimateDecodedBytes(it) }
+            if (decodedBytes < 0L) decodedBytes = 0L
+        }
+    }
+
+    private fun clearDecodedLocked() {
+        decoded.clear()
+        decodedBytes = 0L
+    }
+
+    private fun clearDecoded() {
+        synchronized(decoded) { clearDecodedLocked() }
+    }
+
+    private fun trimDecodedLocked() {
+        while (decoded.isNotEmpty() && (decoded.size > DECODE_CACHE || decodedBytes > decodedBudget)) {
+            val it = decoded.entries.iterator()
+            val eldest = it.next()
+            decodedBytes -= estimateDecodedBytes(eldest.value)
+            it.remove()
+            decodedEvictions.incrementAndGet()
+        }
+        if (decodedBytes < 0L) decodedBytes = 0L
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> decodedGet(key: String): T? = synchronized(decoded) {
+        val v = decoded[key] as? T
+        if (v != null) decodedHits.incrementAndGet() else decodedMisses.incrementAndGet()
+        v
+    }
+
+    private fun putDecoded(key: String, value: Any) {
+        val bytes = estimateDecodedBytes(value)
+        synchronized(decoded) {
+            decoded.remove(key)?.let { decodedBytes -= estimateDecodedBytes(it) }
+            if (bytes > DECODED_HARD_CAP_BYTES) return
+            decoded[key] = value
+            decodedBytes += bytes
+            trimDecodedLocked()
+        }
+    }
 
     // ------------------------------------------------------------------ 内部
 
@@ -1012,32 +1130,26 @@ class LocalStore(
 
     /** 直读 + 解码缓存（同一屏里自选 10 行会被问很多次，解一次就够）。 */
     private fun <T> decodeDirect(shard: String, codec: com.ceres.data.CacheCodec<T>): T? {
-        synchronized(decoded) {
-            @Suppress("UNCHECKED_CAST")
-            (decoded[shard] as? T)?.let { return it }
-        }
+        decodedGet<T>(shard)?.let { return it }
         val raw = readShardDirect(shard) ?: return null
         val v = try {
             codec.decode(raw)
         } catch (t: Throwable) {
             null
         } ?: return null
-        synchronized(decoded) { decoded[shard] = v as Any }
+        putDecoded(shard, v)
         return v
     }
 
     private fun <T> decode(shard: String, codec: com.ceres.data.CacheCodec<T>): T? {
-        synchronized(decoded) {
-            @Suppress("UNCHECKED_CAST")
-            (decoded[shard] as? T)?.let { return it }
-        }
+        decodedGet<T>(shard)?.let { return it }
         val raw = readShard(shard) ?: return null
         val v = try {
             codec.decode(raw)
         } catch (t: Throwable) {
             null
         } ?: return null
-        synchronized(decoded) { decoded[shard] = v as Any }
+        putDecoded(shard, v)
         return v
     }
 
@@ -1051,6 +1163,7 @@ class LocalStore(
     private fun readShardDirect0(shard: String): String? {
         val f = fileFor(shard) ?: return null
         if (!f.isFile) return null
+        diskReads.incrementAndGet()
         return try {
             val lines = f.readText(Charsets.UTF_8).split('\n', limit = 4)
             if (lines.size < 4 || lines[0] != HEADER || lines[1] != shard) return null
@@ -1070,6 +1183,7 @@ class LocalStore(
 
     private fun readShard0(shard: String): String? {
         val m = shards[shard] ?: return null
+        diskReads.incrementAndGet()
         return try {
             val text = m.file.readText(Charsets.UTF_8)
             val lines = text.split('\n', limit = 4)
@@ -1103,7 +1217,7 @@ class LocalStore(
                 shards.remove(m.shard)
                 symbols.entries.removeAll { it.value == m.shard }
                 barWide.entries.removeAll { it.value == m.shard }
-                synchronized(decoded) { decoded.remove(m.shard) }
+                invalidateDecoded(m.shard)
             }
         }
         compactJournal()
@@ -1180,6 +1294,10 @@ class LocalStore(
 
         private const val DECODE_CACHE = 96
 
+        /** B5：解码缓存起始字节预算 16MB；单条超过 24MB 不放入，硬上限 24MB。 */
+        private const val DECODED_BUDGET_BYTES = 16L * 1024 * 1024
+        private const val DECODED_HARD_CAP_BYTES = 24L * 1024 * 1024
+
         /** 供探针断言"容量够不够装一屏 × 3 类"（改这个数必须同步改判据）。 */
         const val DECODE_CACHE_FOR_PROBE: Int = DECODE_CACHE
         private const val COMPACT_EVERY = 512L
@@ -1216,13 +1334,13 @@ class LocalStore(
         private fun dec(row: String): ConvertibleBond? {
             val c = row.split('\t')
             if (c.size < 25) return null
-            fun n(i: Int) = c[i].trim().toDoubleOrNull() ?: 0.0
+            fun n(i: Int) = FastDouble.parse(c[i].trim()) ?: 0.0
             return try {
                 ConvertibleBond(
                     code = c[0], name = c[1], price = n(2), pct = n(3), amount = n(4),
                     turnover = n(5), stockCode = c[6], stockName = c[7], stockPct = n(8),
                     stockPrice = n(9), convPrice = n(10), convValue = n(11), convPremium = n(12),
-                    purePremium = c[13].trim().toDoubleOrNull(), remainSize = n(14),
+                    purePremium = FastDouble.parse(c[13].trim()), remainSize = n(14),
                     remainEstimated = c[15] == "1", remainYears = n(16), rating = c[17],
                     listed = c[18], issueSize = n(19), resaleTrigger = n(20),
                     redeemTrigger = n(21), hasRedeemClause = c[22] == "1",

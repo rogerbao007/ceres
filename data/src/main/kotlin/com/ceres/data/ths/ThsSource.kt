@@ -1,4 +1,5 @@
 package com.ceres.data.ths
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Json
 import com.ceres.data.JsonValue
@@ -198,12 +199,12 @@ object ThsSource {
             if (c.size < 5) continue
             val hm = c[0].trim()
             if (hm.length != 4) continue
-            val price = c[1].toDoubleOrNull() ?: continue
-            val avg = c[3].toDoubleOrNull() ?: price
+            val price = FastDouble.parse(c[1]) ?: continue
+            val avg = FastDouble.parse(c[3]) ?: price
             // 实测（600519 11-20）：列序是 `HHmm,该分钟价,该分钟成交额(元),当日均价,该分钟成交量(股)`，
             // **量与额都是当分钟值、不是累计**——0930 给 23497 股 = 235 手，与东财 09:30 的 235 手一致；
             // 15:00 给 192209 股 = 1922 手，与东财 15:00 的 1922 手一致。所以这里**不做差**。
-            val minuteVol = c[4].toDoubleOrNull() ?: 0.0
+            val minuteVol = FastDouble.parse(c[4]) ?: 0.0
             out.add(TrendPoint(time = hm.substring(0, 2) + ":" + hm.substring(2), price = price, avg = avg, volume = minuteVol / 100.0))
         }
         if (out.isEmpty()) return Result.Err("THS 分时解析为空（$sym）")
@@ -223,12 +224,12 @@ object ThsSource {
             val date = c[0].trim()
             if (date.length != 8) continue
             // 列序是 日期,开,高,低,收,量(股),额(元) —— 注意是高在前、收在后（与东财相反）
-            val o = c[1].toDoubleOrNull() ?: continue
-            val h = c[2].toDoubleOrNull() ?: continue
-            val l = c[3].toDoubleOrNull() ?: continue
-            val cl = c[4].toDoubleOrNull() ?: continue
-            val volShares = c[5].toDoubleOrNull() ?: 0.0
-            val amt = c[6].toDoubleOrNull() ?: 0.0
+            val o = FastDouble.parse(c[1]) ?: continue
+            val h = FastDouble.parse(c[2]) ?: continue
+            val l = FastDouble.parse(c[3]) ?: continue
+            val cl = FastDouble.parse(c[4]) ?: continue
+            val volShares = FastDouble.parse(c[5]) ?: 0.0
+            val amt = FastDouble.parse(c[6]) ?: 0.0
             out.add(
                 com.ceres.data.Bar(
                     date = date.substring(0, 4) + "-" + date.substring(4, 6) + "-" + date.substring(6),

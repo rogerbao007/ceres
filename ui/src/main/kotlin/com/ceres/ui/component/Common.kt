@@ -100,6 +100,12 @@ fun NumText(
     flashKey: Any? = null,
 
     columnWidth: androidx.compose.ui.unit.Dp? = null,
+    /**
+     * wrap-content 数字槽的宽度上界（与 [columnWidth] 二选一；columnWidth 优先）。
+     * 只约束「最长能画多宽」，不改变自身宽度（intrinsic），所以不会撑宽外层的底闪 pill；
+     * 不给上界（且无 columnWidth）时回落 `Text`。
+     */
+    wrapMaxWidth: androidx.compose.ui.unit.Dp? = null,
 ) {
     // 1.10.0 文字排版：样式对象**只建一次**。
     // 为什么在意：Compose 的 TextPainter 用 (text, style, constraints, …) 当 LRU key，
@@ -118,19 +124,37 @@ fun NumText(
             fontFeatureSettings = if (tabular) "tnum" else null,
         )
     }
-    if (columnWidth != null && maxLines == 1) {
-        // 定宽列：测量结果进进程级 LRU，绘制只做一次 §drawText。
+    if (maxLines == 1 && (columnWidth != null || wrapMaxWidth != null)) {
+        // 测量结果进进程级 LRU，绘制只做一次 §drawText。
         // 高度自己给 —— Canvas 本质是 Spacer + drawBehind，没有内容尺寸。
         val density = androidx.compose.ui.platform.LocalDensity.current
-        val widthPx = with(density) { columnWidth.roundToPx() }.coerceAtLeast(1)
         val styleId = "num|${size.value}|${weight.weight}|${font.hashCode()}|$tabular"
-        val layout = com.ceres.ui.perf.rememberNumLayout(
-            text = text,
-            style = numStyle,
-            styleId = styleId,
-            widthPx = widthPx,
-            alignEnd = align == TextAlign.End,
-        )
+        val alignEnd = align == TextAlign.End
+        val layout: androidx.compose.ui.text.TextLayoutResult
+        val w: androidx.compose.ui.unit.Dp
+        if (columnWidth != null) {
+            val widthPx = with(density) { columnWidth.roundToPx() }.coerceAtLeast(1)
+            layout = com.ceres.ui.perf.rememberNumLayout(
+                text = text,
+                style = numStyle,
+                styleId = styleId,
+                widthPx = widthPx,
+                alignEnd = alignEnd,
+            )
+            w = columnWidth
+        } else {
+            // intrinsic 模式：布局宽度 = 墨迹宽度（≤ 上界 px），超长按上界截断。
+            val maxWidthPx = with(density) { wrapMaxWidth!!.roundToPx() }.coerceAtLeast(1)
+            layout = com.ceres.ui.perf.rememberNumLayout(
+                text = text,
+                style = numStyle,
+                styleId = styleId,
+                widthPx = null,
+                alignEnd = alignEnd,
+                maxWidthPx = maxWidthPx,
+            )
+            w = with(density) { layout.size.width.toDp() }
+        }
         val h = with(density) { layout.size.height.toDp() }
         // modifier 必须放在 size 之前：调用方传进来的 `.alpha(0.7f)` 是 graphicsLayer，
         // 写在 size 之后会把 layer 套在 Canvas 外面（顺序不同合成路径就不同，实测自选页
@@ -142,7 +166,7 @@ fun NumText(
         // 语义放最前：`semantics{}` 会把节点包成一层，若放在 alpha 之后，
         // 语义层就在 graphicsLayer 里面 → 合成顺序变化，整列抗锯齿差 1~4 个色阶
         // （实测同一份代码两次渲染 4.3% 像素差 3~4，看着像"像素抖动"其实是层序不同）。
-        androidx.compose.foundation.Canvas(sem.then(modifier).then(Modifier.width(columnWidth).height(h))) {
+        androidx.compose.foundation.Canvas(sem.then(modifier).then(Modifier.width(w).height(h))) {
             drawText(layout, color = color, topLeft = androidx.compose.ui.geometry.Offset(0f, 0f))
         }
         return
@@ -186,6 +210,8 @@ fun PctText(
     weight: FontWeight = FontWeight.SemiBold,
     /** 定宽列宽度：非 null 时走 [NumText] 的段落缓存路径。 */
     columnWidth: androidx.compose.ui.unit.Dp? = null,
+    /** wrap-content 上界：非 null 且 columnWidth==null 时走 [NumText] 的 intrinsic 缓存路径。 */
+    wrapMaxWidth: androidx.compose.ui.unit.Dp? = null,
     // 骨架行（Quote.stale）要把涨跌压到 70% 不透明度，需要一个能被外层塞进来的 modifier
     modifier: Modifier = Modifier,
     /** 同 [NumText] 的 `flashKey`：涨跌幅闪烁的值键，null = 不闪。 */
@@ -205,9 +231,12 @@ fun PctText(
         else -> pal.flat
     }
     // 字符串按值 remember：`formatPct` 内部是 String.format，每秒一刷新帧会白造一次新串。
-    val formatted = remember(pct) { formatPct(pct) }
+    // A-10：键里带上「涨跌幅小数位」偏好（formatPct 读 DisplayPrefs.pctDigits）——否则改设置后
+    // 同一 pct 值命中旧串，行内位数不跟着变。
+    val pctDigits = DisplayPrefs.pctDigits
+    val formatted = remember(pct, pctDigits) { formatPct(pct) }
     val text = rawText ?: formatted
-    Box(modifier) { NumText(text, color, size, weight, columnWidth = columnWidth) }
+    Box(modifier) { NumText(text, color, size, weight, columnWidth = columnWidth, wrapMaxWidth = wrapMaxWidth) }
 }
 
 @Composable
@@ -218,12 +247,16 @@ fun PriceText(
     modifier: Modifier = Modifier,
     /** 定宽列宽度：非 null 时走 [NumText] 的段落缓存路径（见那里的注释）。 */
     columnWidth: androidx.compose.ui.unit.Dp? = null,
+    /** wrap-content 上界：非 null 且 columnWidth==null 时走 [NumText] 的 intrinsic 缓存路径。 */
+    wrapMaxWidth: androidx.compose.ui.unit.Dp? = null,
 ) {
     val pal = Pal.current
     val color = limitColor ?: quoteTone(quote, pal)
     // 无价（集合竞价前/停牌/源缺列）显示「—」而不是 0.00 —— 0.00 会被读成"价格归零"
-    val text = remember(quote.price) { if (quote.hasPrice) formatPrice(quote.price) else "—" }
-    Box(modifier) { NumText(text, color, size, FontWeight.SemiBold, columnWidth = columnWidth) }
+    // A-10：键带上价格小数位偏好（`formatPrice` 读 DisplayPrefs.priceDigits）。
+    val priceDigits = DisplayPrefs.priceDigits
+    val text = remember(quote.price, priceDigits) { if (quote.hasPrice) formatPrice(quote.price) else "—" }
+    Box(modifier) { NumText(text, color, size, FontWeight.SemiBold, columnWidth = columnWidth, wrapMaxWidth = wrapMaxWidth) }
 }
 
 /**
@@ -535,6 +568,20 @@ fun QuoteRow(
         -1 -> pal.limitDown
         else -> null
     }
+    // A-10：行内展示派生按「它真正读到的字段」remember —— 父级无关状态重组 / 同一份 quote 再次
+    // 进组合时零重建；格式化类结果把影响输出的 DisplayPrefs（小数位/单位）一起放进键。
+    val tag = remember(quote.secid) { marketTag(quote.secid) }
+    val codeText = remember(quote.code) { displayCode(quote.code) }
+    val rowCurrency = remember(quote.secid) { currencyCode(quote.secid) }
+    val netInflowText = remember(quote.netInflow, rowCurrency) {
+        "净流入 " + (if (quote.netInflow != 0.0) signedYuan(quote.netInflow) else "—") +
+            (rowCurrency?.let { " $it" } ?: "")
+    }
+    val pctDigits = DisplayPrefs.pctDigits
+    val turnoverText = remember(quote.turnover, pctDigits) { "换手 " + formatPctBare(quote.turnover) + "%" }
+    val summaryText = remember(security, originalQuote) {
+        security?.summary(originalQuote)?.takeIf { it.isNotEmpty() }
+    }
     // 行高：紧凑档（设置里的「列表行高」+ 全局紧凑）叠加，TIGHT 比 NORMAL 少 3dp，LOOSE 多 3dp
     val vPad = when {
         compact -> 6.dp
@@ -565,7 +612,6 @@ fun QuoteRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
-                val tag = marketTag(quote.secid)
                 if (tag != null) {
                     // 间距折进 padding 而不是 Spacer：Spacer 是独立 layout 节点，
 
@@ -583,16 +629,13 @@ fun QuoteRow(
                 if (lim != 0) {
                     Tag(if (lim > 0) "涨停" else "跌停", limColor!!, Modifier.padding(end = 5.dp))
                 }
-                Text(displayCode(quote.code), style = MaterialTheme.typography.labelSmall, color = meta)
+                Text(codeText, style = MaterialTheme.typography.labelSmall, color = meta)
                 // 主力净流入：有值就跟着代码显示（榜单「净流入」分类与自选页共用这一行），
                 // 数据源不给时只有榜单的净流入分类才写明「—」，别的分类干脆不占位。
                 if (!referenceOnly && (quote.netInflow != 0.0 || netInflowFallback)) {
                     Text(" · ", style = MaterialTheme.typography.labelSmall, color = meta.copy(alpha = 0.4f))
-                    // 港美的净流入是原币种：同一行里挂着成交额后缀，这里也必须标，不能一处标一处不标
-                    val inflowCc = currencyCode(quote.secid)
                     Text(
-                        "净流入 " + (if (quote.netInflow != 0.0) signedYuan(quote.netInflow) else "—") +
-                            (inflowCc?.let { " $it" } ?: ""),
+                        netInflowText,
                         style = MaterialTheme.typography.labelSmall,
                         color = when {
                             quote.netInflow > 0 -> pal.up
@@ -605,14 +648,14 @@ fun QuoteRow(
                 if (!referenceOnly && quote.turnover > 0 && DisplayPrefs.showTurnover) {
                     Text(" · ", style = MaterialTheme.typography.labelSmall, color = meta.copy(alpha = 0.4f))
                     Text(
-                        "换手 " + formatPctBare(quote.turnover) + "%",
+                        turnoverText,
                         style = MaterialTheme.typography.labelSmall,
                         color = meta.copy(alpha = 0.85f),
                         maxLines = 1,
                     )
                 }
             }
-            security?.summary(originalQuote)?.takeIf { it.isNotEmpty() }?.let { label ->
+            summaryText?.let { label ->
                 Text(label, style = MaterialTheme.typography.labelSmall, color = meta)
             }
         }
@@ -647,11 +690,18 @@ fun QuoteRow(
             // 截图里读起来像"名字和数字粘在一起"（big- 变体上最明显）。
             // 港美多挂一个币种小字，70dp 装不下「278.61亿 USD」（会被后面的 sparkline 切掉尾巴），
             // 这一档单独放到 82dp；紧凑档没地方再让，币种就不挂（详情页有完整写法）。
-            val ccCode = if (compact) null else currencyCode(quote.secid)
+            val ccCode = if (compact) null else rowCurrency
+            val numberUnit = DisplayPrefs.numberUnit
+            val amountText = remember(amountYuan, numberUnit) {
+                if (amountYuan > 0) formatAmount(amountYuan) else "—"
+            }
+            val volumeText = remember(lots, quote.volumeUnit) {
+                if (lots > 0) formatVolume(lots, quote.volumeUnit) else "—"
+            }
             Column(Modifier.width(if (compact) 58.dp else if (ccCode != null) 82.dp else 70.dp).padding(start = 6.dp)) {
                 Row(verticalAlignment = Alignment.Bottom) {
                     Text(
-                        if (amountYuan > 0) formatAmount(amountYuan) else "—",
+                        amountText,
                         style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
                         color = meta.copy(alpha = 0.9f),
                         maxLines = 1,
@@ -663,7 +713,7 @@ fun QuoteRow(
                 }
                 Text(
                     // 第二行放量；振幅放不下就在窄屏省略，详情页还有完整的一栏
-                    if (lots > 0) formatVolume(lots, quote.volumeUnit) else "—",
+                    volumeText,
                     style = MaterialTheme.typography.labelSmall,
                     color = meta.copy(alpha = 0.55f),
                     maxLines = 1,
@@ -708,11 +758,13 @@ fun QuoteRow(
                     enabled = DisplayPrefs.motionLevel != "REDUCED",
                 ).alpha(staleAlpha),
             ) {
-                PriceText(quote, 16.sp, limitColor = limColor)
+                // A-03：wrap-content 槽给上界（价格列宽 88dp），intrinsic 缓存布局 → 不撑宽底闪 pill。
+                PriceText(quote, 16.sp, limitColor = limColor, wrapMaxWidth = OsMetrics.priceColumn)
                 PctText(
                     quote.pct,
                     12.sp,
                     rawText = quotePctRawText(quote),
+                    wrapMaxWidth = OsMetrics.priceColumn,
                     modifier = Modifier.padding(top = 1.dp),
                 )
             }

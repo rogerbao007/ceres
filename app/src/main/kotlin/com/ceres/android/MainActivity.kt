@@ -24,6 +24,18 @@ import com.ceres.ui.CeresRoot
 import com.ceres.ui.theme.DisplayPrefs
 
 class MainActivity : ComponentActivity() {
+    /**
+     * A-03：系统报内存偏低（≥ TRIM_MEMORY_RUNNING_LOW）时清掉进程级数字段落缓存
+     * （`com.ceres.ui.perf.clearLayoutCache()`，512 条上限，实测上界约 1.5MB）。
+     * 只清缓存不丢功能：下一次组合会重新测量并填回。
+     */
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            com.ceres.ui.perf.clearLayoutCache()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         com.ceres.data.perf.StartupSignal.mark("activity.onCreate.begin")
         // 凭据加密宿主必须在**装载偏好之前**装好：`DisplayPrefs.load()` 里要解密磁盘上的

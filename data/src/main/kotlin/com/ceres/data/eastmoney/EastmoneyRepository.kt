@@ -281,6 +281,9 @@ class EastmoneyRepository(
     override fun cachedTrends(secid: String, days: Int): List<TrendPoint> =
         cache.local?.cachedTrends(secid, days) ?: emptyList()
 
+    override fun cachedTrendsMemory(secid: String, days: Int): List<TrendPoint> =
+        cache.local?.cachedTrendsMemory(secid, days) ?: emptyList()
+
     override fun cachedBars(secid: String, klt: Int): List<Bar> = cache.local?.cachedBars(secid, klt) ?: emptyList()
 
     override fun cachedBonds(): List<com.ceres.data.bond.ConvertibleBond> =

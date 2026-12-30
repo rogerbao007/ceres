@@ -10,6 +10,7 @@ import com.ceres.data.RankKind
 import com.ceres.data.Result
 import com.ceres.data.SearchHit
 import com.ceres.data.clock.MarketClock
+import com.ceres.data.units.FastDouble
 import com.ceres.ui.component.formatAmount
 import com.ceres.ui.component.formatPct
 import com.ceres.ui.data.WatchlistKvStore
@@ -343,7 +344,7 @@ object NewsBrief {
         return MarketLine(at, head.getOrNull(2).orEmpty(), head.getOrNull(1).orEmpty(), rows)
     }
 
-    private fun dbl(s: String): Double? = if (s == "n") null else s.toDoubleOrNull()
+    private fun dbl(s: String): Double? = if (s == "n") null else FastDouble.parse(s)
 
     // ------------------------------------------------------------------ 维度词表（政策 ×2 / 金融 ×1）
 

@@ -9,6 +9,17 @@ import java.util.Locale
 
 object MemoryBudget {
 
+    /**
+     * 独立于 [RepoCache] 的计算型缓存预算（B2 的 QuantMemo/派生行面板/其它由 UI 持有的大对象）。
+     * 数据层只负责按 RSS 闸门调用 [trimTo]；具体持有者实现这个接口并注册到 [registerCalcBudget]。
+     */
+    interface CalcBudget {
+        fun usedBytes(): Long
+        /** 裁到不超过 [bytes]，返回被释放的条目数。 */
+        fun trimTo(bytes: Long): Int
+        fun clear(): Int
+    }
+
     /** 内存缓存（解码后的对象）预算。 */
     const val CACHE_BUDGET: Long = 128L * 1024 * 1024
 
@@ -88,12 +99,91 @@ object MemoryBudget {
     @Volatile
     var lastGate: String = ""
 
+    @Volatile
+    private var registeredKeepProvider: (() -> Set<String>)? = null
+
+    @Volatile
+    private var registeredCalcBudget: CalcBudget? = null
+
+    /**
+     * D-1：自选/当前焦点/预取邻域/量化窗口的保留名单由 UI 注册。provider 为 null 或返回空集时，
+     * 超预算回收**不得**只凭 `key.contains(...)` 把全部 TRENDS/BARS 定向淘汰（那会把自选分时也清掉），
+     * 只能退到本地解码缓存回收 + `trimTo(90%)` 兜底。
+     */
+    fun registerKeepProvider(provider: (() -> Set<String>)?) {
+        registeredKeepProvider = provider
+    }
+
+    fun registerCalcBudget(budget: CalcBudget?) {
+        registeredCalcBudget = budget
+    }
+
+    /**
+     * B13：把 UI 多个持有者的 [CalcBudget] 合成一个实例注册/传入 `gates(calc = ...)`。
+     *
+     * 设计口径（perf-memory-plan-final §3）：B1 确认材料、B6 QuantMemo/面板派生、A-02 路由保活
+     * rememberData、A-03 数字布局缓存、A-06/A-07 图表派生各自实现 [CalcBudget]；UI 侧组装一个
+     * [CompositeCalcBudget] 后只注册一个实例，由 RSS 闸门统一按 usedBytes 比例裁剪，避免多个持有者
+     * 互相覆盖 `registerCalcBudget` 的单槽。
+     */
+    class CompositeCalcBudget(private val budgets: List<CalcBudget>) : CalcBudget {
+        override fun usedBytes(): Long = budgets.sumOf { it.usedBytes().coerceAtLeast(0L) }
+
+        override fun trimTo(bytes: Long): Int {
+            val total = usedBytes()
+            if (total <= bytes) return 0
+            val targetTotal = bytes.coerceAtLeast(0L)
+            var trimmed = 0
+            for (b in budgets) {
+                val u = b.usedBytes().coerceAtLeast(0L)
+                if (u <= 0L) continue
+                val target = (targetTotal * u / total).coerceAtMost(u)
+                trimmed += b.trimTo(target)
+            }
+            if (usedBytes() > targetTotal) {
+                for (b in budgets) {
+                    trimmed += b.trimTo(0L)
+                    if (usedBytes() <= targetTotal) break
+                }
+            }
+            return trimmed
+        }
+
+        override fun clear(): Int = budgets.sumOf { it.clear() }
+    }
+
+    /** 闸门实际使用的保留名单：显式参数优先，其次注册的 provider；两者都没有就是空集。 */
+    fun effectiveKeepSecids(keepSecids: Collection<String> = emptyList()): Set<String> =
+        if (keepSecids.isNotEmpty()) keepSecids.toSet() else registeredKeepProvider?.invoke().orEmpty()
+
+    /** 显式 provider 优先；未传时回落到 [registerKeepProvider] 注册的全局 provider。 */
+    private fun resolveKeepSecids(provider: (() -> Set<String>)?): Set<String> =
+        if (provider != null) provider() else registeredKeepProvider?.invoke().orEmpty()
+
 
     /** 探针专用：>0 时用它代替真实 RSS，用来演练三道闸门（生产路径永远不设）。 */
     @Volatile
     var rssOverrideForTest: Long = -1L
 
-    fun gates(cache: RepoCache, keepSecids: Collection<String> = emptyList(), onPausePrefetch: () -> Unit = {}): String {
+    /**
+     * B13 闸门入口：`gates(cache, keepProvider, calc, onPausePrefetch)`。
+     *
+     * - [keepProvider] 显式传入时优先；传 null 时用 [registerKeepProvider] 的全局 provider；仍为空集时
+     *   `enforce` 不做 TRENDS/BARS 定向淘汰，只走 `trimTo(budget*90/100)` 兜底（D-1）；
+     * - [calc] 显式传入时优先，否则用 [registerCalcBudget] 的全局实例；**CALC 裁剪由 RSS 独立驱动**，
+     *   即使 `cache.memoryBytes() <= budget`、`enforce` 早退，600/720/800 档仍分别裁 50%/25%/清空；
+     * - 末尾 trailing lambda 仍绑定到 [onPausePrefetch]（保持既有 `gates(cache) { ... }` 调用兼容）。
+     *
+     * A-02 降级说明：页面 `rememberData` 与 `Cache.mem` 是两份独立内存；600–720 时允许页面保活槽
+     * （A-02）降级/释放旧数据，不能把 Cache 的回收结果当成页面内 remember 对象已释放。
+     */
+    fun gates(
+        cache: RepoCache,
+        keepProvider: (() -> Set<String>)? = null,
+        calc: CalcBudget? = null,
+        onPausePrefetch: () -> Unit = {},
+    ): String {
+        val activeCalc = calc ?: registeredCalcBudget
         val rss = if (rssOverrideForTest > 0) rssOverrideForTest else rssBytes()
         lastRss = rss
         if (rss < RSS_GATE_EVICT) return ""
@@ -107,7 +197,10 @@ object MemoryBudget {
             rss >= RSS_TARGET -> {
                 // 800MB：清内存缓存（磁盘不动），并记一条 P0 —— 这是"最后一道防线"。
                 val (n, f) = cache.trimTo(0L)
-                val msg = "RSS " + fmt(rss) + " ≥ 上限 " + fmt(RSS_TARGET) + " → 清内存缓存 $n 条/" + fmt(f) + "（磁盘未动）"
+                val c = activeCalc
+                val cleared = c?.clear() ?: 0
+                val msg = "RSS " + fmt(rss) + " ≥ 上限 " + fmt(RSS_TARGET) + " → 清内存缓存 $n 条/" + fmt(f) +
+                    (if (c != null) " · Calc 清空 $cleared 项" else "") + "（磁盘未动）"
                 runCatching { com.ceres.data.diag.RuntimeLog.warn("memory", "P0 " + msg) }
                 msg
             }
@@ -115,12 +208,28 @@ object MemoryBudget {
                 onPausePrefetch()
                 val local: LocalStore? = cache.local
                 val d = local?.dropDecodedCache() ?: 0
-                val msg = "RSS " + fmt(rss) + " ≥ " + fmt(RSS_GATE_PAUSE) + " → 停预取 · 丢解码缓存 $d 条"
+                val trimMsg = trimCalcTo(25, activeCalc)
+                val msg = "RSS " + fmt(rss) + " ≥ " + fmt(RSS_GATE_PAUSE) + " → 停预取 · 丢解码缓存 $d 条" + trimMsg
                 runCatching { com.ceres.data.diag.RuntimeLog.warn("memory", "P1 " + msg) }
                 msg
             }
-            else -> enforce(cache, keepSecids)
+            else -> {
+                val evictMsg = enforceResolved(cache, resolveKeepSecids(keepProvider))
+                val trimMsg = trimCalcTo(50, activeCalc)
+                listOf(evictMsg, trimMsg).filter { it.isNotBlank() }.joinToString(" · ")
+            }
         }
+    }
+
+    private fun trimCalcTo(percent: Int, c: CalcBudget?): String {
+        if (c == null) return ""
+        val before = c.usedBytes()
+        if (before <= 0L) return ""
+        val target = before * percent / 100
+        val n = c.trimTo(target)
+        val after = c.usedBytes()
+        if (n == 0 && after >= before) return ""
+        return " · Calc 裁至 ${percent}% $n 项（${fmt(before)}→${fmt(after)}）"
     }
 
     /**
@@ -128,17 +237,25 @@ object MemoryBudget {
      * 顺序见类注释，刻意要把"最痛"的留到最后。
      */
     fun enforce(cache: RepoCache, keepSecids: Collection<String> = emptyList()): String {
+        return enforceResolved(cache, effectiveKeepSecids(keepSecids))
+    }
+
+    private fun enforceResolved(cache: RepoCache, keep: Set<String>): String {
         val used = cache.memoryBytes()
         val budget = cache.memoryBudget()
         if (used <= budget) return ""
         val sb = StringBuilder("超预算回收：已用 ${fmt(used)} / 预算 ${fmt(budget)}")
         // ① 非自选的分时/日K
-        val keep = keepSecids.toSet()
-        val (n1, f1) = cache.evictWhere { key, kind ->
-            (kind == CacheKind.TRENDS || kind == CacheKind.BARS) &&
-                keep.none { key.contains(it) }
+        if (keep.isNotEmpty()) {
+            val (n1, f1) = cache.evictWhere { key, kind ->
+                (kind == CacheKind.TRENDS || kind == CacheKind.BARS) &&
+                    keep.none { key.contains(it) }
+            }
+            sb.append(" · 淘汰非自选分时/日K ${n1} 条/${fmt(f1)}")
+        } else {
+            // 没有保留名单（provider 未注册/自选为空）时，绝不能把全部 TRENDS/BARS 当成"非自选"清掉。
+            sb.append(" · 无自选名单，跳过非自选分时/日K定向淘汰")
         }
-        sb.append(" · 淘汰非自选分时/日K ${n1} 条/${fmt(f1)}")
         if (cache.memoryBytes() <= budget) return sb.toString()
         // ② 本地库解码缓存 → 索引
         val local: LocalStore? = cache.local

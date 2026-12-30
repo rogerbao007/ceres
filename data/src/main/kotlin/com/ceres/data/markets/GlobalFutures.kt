@@ -1,4 +1,5 @@
 package com.ceres.data.markets
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Json
 import com.ceres.data.JsonValue
@@ -270,7 +271,7 @@ object GlobalFuturesSource {
             if (quoted.isEmpty()) continue
             val f = quoted.split(",")
             if (f.size < 14) continue
-            fun at(i: Int): Double = f.getOrNull(i)?.trim()?.toDoubleOrNull() ?: 0.0
+            fun at(i: Int): Double = FastDouble.parse(f.getOrNull(i)?.trim()) ?: 0.0
             out += FuturesQuote(
                 symbol = symbol,
                 name = f[13].trim().ifEmpty { symbol },

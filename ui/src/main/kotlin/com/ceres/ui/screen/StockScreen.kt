@@ -203,6 +203,61 @@ private const val KLINE_MAX = 1200
 private const val TRADES_PREVIEW = 15
 
 /**
+ * 「今年是哪一年」的年度常量（A-06）：股息率脚注原来每次重组都 `Calendar.getInstance().get(YEAR)`
+ * （8–14 次/重组里的一处时钟读数）。进程内跨年不影响口径（只是"年度比去年还老"的启发式多宽容一年），
+ * 且本 App 的进程不会跨年常驻。
+ */
+private val DERIVED_YEAR: Int = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
+
+/**
+ * A-06 探针计数（与 `QuantRowProbe` / `ScrollFreeze` 同惯例：**只在 remember 的 calculation 里**
+ * 自增一次，生产零含义、无锁无分配）。判据见 `StockDerivedProbe.kt`：同输入重组（只切无关状态）→
+ * 各计数 Δ0；换输入 → 对应计数 Δ>0。
+ */
+object StockDerivedProbe {
+    /** 整个 StockScreen 组合函数重新执行的次数（只在函数体第一行 +1；证明「确实重组过」）。 */
+    val recompositions = java.util.concurrent.atomic.AtomicInteger()
+    val dividendTextBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val fundamentalsBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val tradingBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val volRatioBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val allNewsBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val distinctNewsBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val bookAsksBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val ohlcStripBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val intradayLegendBuilds = java.util.concurrent.atomic.AtomicInteger()
+    val toneColorsBuilds = java.util.concurrent.atomic.AtomicInteger()
+
+    fun reset() {
+        recompositions.set(0)
+        dividendTextBuilds.set(0)
+        fundamentalsBuilds.set(0)
+        tradingBuilds.set(0)
+        volRatioBuilds.set(0)
+        allNewsBuilds.set(0)
+        distinctNewsBuilds.set(0)
+        bookAsksBuilds.set(0)
+        ohlcStripBuilds.set(0)
+        intradayLegendBuilds.set(0)
+        toneColorsBuilds.set(0)
+    }
+
+    fun snapshot(): Map<String, Int> = linkedMapOf(
+        "recompositions" to recompositions.get(),
+        "dividendText" to dividendTextBuilds.get(),
+        "fundamentals" to fundamentalsBuilds.get(),
+        "trading" to tradingBuilds.get(),
+        "volRatio" to volRatioBuilds.get(),
+        "allNews" to allNewsBuilds.get(),
+        "distinctNews" to distinctNewsBuilds.get(),
+        "bookAsks" to bookAsksBuilds.get(),
+        "ohlcStrip" to ohlcStripBuilds.get(),
+        "intradayLegend" to intradayLegendBuilds.get(),
+        "toneColors" to toneColorsBuilds.get(),
+    )
+}
+
+/**
  * 指数还是个股：指数 secid 是「市场.代码」，上证系列在市场 1 且代码 000xxx（1.000001 上证、1.000300 沪深300），
  * 深证系列在市场 0 且代码 399xxx（0.399001 深证成指、0.399006 创业板指）。
  * 个股 000001 平安银行在市场 0，所以不会误判成指数。
@@ -296,6 +351,7 @@ fun StockScreen(
 
     previewTradesOpen: Boolean = false,
 ) {
+    StockDerivedProbe.recompositions.incrementAndGet()
     val pal = Pal.current
     var refreshTick by remember(secid) { mutableIntStateOf(0) }
     val plan = com.ceres.ui.component.LocalLayoutPlan.current
@@ -510,6 +566,149 @@ fun StockScreen(
         pageFetch.bundle?.barsFor(secid, 101, 6)?.let { com.ceres.data.Result.Ok(it) }
             ?: state.repo.bars(secid, 101, 6)
     }.chronological()
+    // ── A-06：个股页派生值的字段级记忆 ─────────────────────────────────────────────
+    // 现状代价（改前）：下面这些值原来在 LazyColumn 的 DSL 里现算 —— 每次重组（2s 报价刷新或
+    // 任何一次页面重组）都会重跑 8–14 次 `String.format`、新建 3 个 List（fundamentals / trading /
+    // allNews）、一次 `distinctBy`、一次 `asReversed` 视图与数段 `AnnotatedString`。
+    // 改后：每个派生只按它真正读到的字段做 key —— 字段不变就不重算；价格/涨跌这些高频字段只
+    // 影响必须跟着变的那些（如股息率）。计数进 `StockDerivedProbe`（探针 `StockDerivedProbe.kt`）。
+    val secTag = chartTag                       // marketTag(secid)；chartTag 只随 secid 变（见上方 chartTag）
+    val ccSuffix = remember(secid) { currencyCode(secid) }
+    val isFutures = secTag == "期"
+    // 股息率：数据层只给「每股分红 + 会计年度」，率必须用**现价**现算 —— 缓存里存率会和屏幕上的
+    // 价格对不上（每秒钟都在变）。所以 key 含 q?.price（现价变 → 率变 → 文案变）；其余字段
+    // （pe/pb/涨跌停/换手/振幅/股息口径）盘中不变，不随 2s 报价刷新重算。
+    val dps = detail?.dividendPerShare ?: 0.0
+    val dividendYear = detail?.dividendYear ?: 0
+    val dividendKnown = detail?.dividendKnown == true && !referenceOnly && q?.hasPrice == true
+    val dividendYield = remember(dividendKnown, dps, q?.price) {
+        if (dividendKnown && dps > 0 && q != null && q.price > 0) dps / q.price * 100.0 else null
+    }
+    // key：dividendYield（现价变才变）, dividendKnown
+    val dividendText = remember(dividendYield, dividendKnown) {
+        StockDerivedProbe.dividendTextBuilds.incrementAndGet()
+        when {
+            dividendYield != null -> String.format(java.util.Locale.US, "%.2f%%", dividendYield)
+            dividendKnown -> "0.00%"
+            else -> "—"
+        }
+    }
+    // 年度比「去年」还老 = 披露过但近年没现金分红（万科A、不少周期股）；
+    // 这一年也正好是股民会怀疑"这率还能不能用"的那一年，所以必须标出来。
+    // key：dividendKnown, dividendYear, dps（年度提示/每股分红文案）
+    val dividendNote = remember(dividendKnown, dividendYear, dps) {
+        when {
+            // 拿不到年度也要说清楚"这个率是最近一个已实施年度的"，不能只留一个裸百分比
+            // （数据侧在"只在中期分过红/次新股"时会退化成 year=0）。
+            dividendKnown && dividendYear <= 0 && dps > 0 ->
+                "股息率按最近一个已实施年度分红计算（年度未标注）"
+            !dividendKnown || dividendYear <= 0 -> null
+            else -> {
+                if (DERIVED_YEAR - dividendYear > 1) {
+                    "股息率按 $dividendYear 年度分红计算，此后未分红"
+                } else {
+                    "股息率按 $dividendYear 年度分红（每股 ${dpsText(dps)} 元）计算"
+                }
+            }
+        }
+    }
+    // 港美的市值是原币种：裸「4.98万亿」会被读成人民币（AAPL 是 USD，差 7 倍）
+    // 期货没有市值/市盈率/市净率这三类股票的估值字段（制度上没有）：
+    // 真源这几项恒 0，本来就进不来；但 mock 会凭空造出来，于是样张上会出现
+    // 「螺纹钢主力 市盈率TTM 19.8」这种一眼假的数（2026-11-26 读图发现）。
+    // key（字段级）：q?.marketCap / q?.floatCap / q?.pe / q?.pb、dividendKnown、dividendYield、
+    // dividendText（港元/美元限制的股息率格）、secTag（港/美判定）、isFutures。
+    val fundamentals = remember(
+        q?.marketCap, q?.floatCap, q?.pe, q?.pb,
+        dividendKnown, dividendYield, dividendText, secTag, isFutures,
+    ) {
+        if (q == null || isFutures) emptyList() else buildList {
+            StockDerivedProbe.fundamentalsBuilds.incrementAndGet()
+            if (q.marketCap > 0) add("总市值" to formatAmount(q.marketCap))
+            if (q.floatCap > 0) add("流通市值" to formatAmount(q.floatCap))
+            // PE 三态：>0 数值 / <0 真亏损（东财 f9 可能为负，实测 1.688180 = -134.49）/
+            // ==0 该源不给这一列（`Quote.pe` 的 0 是"没有"）。0 印「—」而不是不占格：
+
+            if (q.pe != 0.0) {
+                // 与 Metrics 页同口径：`q.pe` = 主源 f9 = 市盈率(动)，备用腿才补 TTM，
+                // 同一格可能混两种口径，所以标签不写 TTM（r3s-23 / 第二轮 m-1 同型未落地处）。
+                add("市盈率" to if (q.pe > 0) String.format(java.util.Locale.US, "%.1f", q.pe) else "亏损")
+            }
+            if (q.pb > 0) add("市净率" to String.format(java.util.Locale.US, "%.2f", q.pb))
+            // 只有「查到了」才占一个格子：查不到时占位会让人以为这票 0% 分红。
+            // 港美再收紧一档（2026-11-26 lead 裁决）：那边腿常常把「没这个字段」报成
+            // `dividendKnown = true + 每股分红 0`（AAPL 就出现过一次 `股息率 0.00%`），
+            // 而 0.00% 读起来是"这票不分红"——与事实相反。所以港美只在**真算出收益率**
+            // （每股分红 > 0 且价格 > 0）时才占这一格，算不出就整格不占位。
+            val divCellAllowed = dividendKnown && (
+                dividendYield != null || (secTag != "港" && secTag != "美")
+                )
+            if (divCellAllowed) add("股息率" to dividendText)
+
+        }
+    }
+    // key（字段级）：q?.limitUp / q?.limitDown / q?.amplitude / q?.turnover、
+    // q?.openInterest / q?.settle（期货两格）、isFutures、secTag、referenceOnly。
+    val trading = remember(
+        q?.limitUp, q?.limitDown, q?.amplitude, q?.turnover,
+        q?.openInterest, q?.settle, isFutures, secTag, referenceOnly,
+    ) {
+        if (q == null || referenceOnly) emptyList() else buildList {
+            StockDerivedProbe.tradingBuilds.incrementAndGet()
+            if (q.limitUp > 0) add("涨停价" to formatPrice(q.limitUp))
+            if (q.limitDown > 0) add("跌停价" to formatPrice(q.limitDown))
+            if (q.amplitude > 0) add("振幅" to String.format(java.util.Locale.US, "%.2f%%", q.amplitude))
+            // 期货没有换手率这个字段（制度上没有），腿就算给了数也不能信；
+            // 这一格与下方「期货没有换手率与涨跌停」的说明必须一致，否则一屏里两处口径打架。
+            if (q.turnover > 0 && secTag != "期") {
+                add("换手率" to String.format(java.util.Locale.US, "%.2f%%", q.turnover))
+            }
+            // ── 期货专属两格（2026-11-26 数据层新增 `openInterest` / `settle`）──
+            // 持仓量=收盘后还留着多少手，与「成交量=今天成交多少手」是两个概念，所以分两格。
+            // 结算价 0 表示该源没给（连续合约盘中确实不提供），这时写「—」并另起一行解释，
+            // 绝不印 `0.00`——那个 0 会被读成"结算价为零"，比不显示更糟。
+            // 持仓量用**全数字 + 千分位**（`Units.fmtAmountFull` 就是这个格式）：
+
+            // 缩成「111.60万手」就四舍五入了（真值 1,115,963 手）。
+            // 期货这两格**固定占位**：腿没给就写「—」，不能因为 0 就把格子抽掉
+            // （否则期货详情会掉进"只有一格"的薄卡，而薄卡又会把「—」念成「仅有结算价 —」）。
+            if (isFutures) {
+                add("持仓量" to if (q.openInterest > 0) {
+                    com.ceres.data.units.Units.fmtAmountFull(q.openInterest) + " 手"
+                } else {
+                    "—"
+                })
+                add("结算价" to if (q.settle > 0) {
+                    com.ceres.data.units.Units.fmtPrice(
+                        q.settle, com.ceres.data.units.SecurityKind.FUTURES,
+                    )
+                } else {
+                    "—"
+                })
+            } else if (q.openInterest > 0) {
+                add("持仓量" to com.ceres.data.units.Units.fmtAmountFull(q.openInterest) + " 手")
+            }
+        }
+    }
+    // 量比 = 今日量 / 前 5 日均量（只跟 volBase 有关，不随 2s 报价刷新重算）
+    val volRatio = remember(volBase) {
+        StockDerivedProbe.volRatioBuilds.incrementAndGet()
+        volumeRatio(volBase)
+    }
+    // 相关资讯 = detail.news + 翻页追加；去重列表也一起记忆（原来每次重组 distinctBy 一次）
+    val allNews = remember(detail?.news, extraNews) {
+        StockDerivedProbe.allNewsBuilds.incrementAndGet()
+        (if (detail != null) detail.news else emptyList()) + extraNews
+    }
+    val distinctNews = remember(allNews) {
+        StockDerivedProbe.distinctNewsBuilds.incrementAndGet()
+        allNews.distinctBy { it.id }
+    }
+    // 卖盘倒序视图（原来每次重组 `book.asks.asReversed()` 新建一个视图）
+    val bookAsksDesc = remember(detail?.book) {
+        StockDerivedProbe.bookAsksBuilds.incrementAndGet()
+        detail?.book?.asks?.asReversed() ?: emptyList()
+    }
     // 趋势分析卡只挂日K/周K/月K：分时与五日看的是当天走势，多空结论没有意义。
     // 与 KLineBlock 用同一个 key+limit，命中同一份数据，不额外发请求。
     // B-013：趋势分析必须**用它自己那个周期**的 K 线。原来固定 101（日线），
@@ -805,6 +1004,27 @@ fun StockScreen(
                 // 128dp：底部粘性操作条（56dp）+ 安全区 + 半个卡片高，否则五档最后一行会被压住
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 128.dp),
             ) {
+                // A-02 保活页旧数据契约：个股页被单槽保活（或切后台）回来时，先显示的是离开前的旧值；
+                // 在恢复后的首轮刷新成功之前（DataState.stale）必须同屏说清「旧数据 + 数据时间」，
+                // 不能拿旧价当新价。quoteAt == 0 是 TDX 协议无时间戳，不编钟点；刷到新值立刻消失。
+                if (detailState.stale) {
+                    item("resume-stale") {
+                        val quoteAt = q?.quoteAt ?: 0L
+                        val stamp = remember(quoteAt) {
+                            if (quoteAt > 0) {
+                                java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date(quoteAt))
+                            } else {
+                                null
+                            }
+                        }
+                        Text(
+                            if (stamp != null) "旧数据 · 更新于 $stamp · 正在刷新…" else "旧数据 · 正在刷新…",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
+                        )
+                    }
+                }
                 item {
                     if (security != null) {
                         val label = security.summary(rawQuote)
@@ -972,7 +1192,7 @@ fun StockScreen(
                     item {
                         OsCard(Modifier.fillMaxWidth()) {
                             Row {
-                                OrderBookSide(book.asks.asReversed(), "卖", pal.down, descending = true, modifier = Modifier.weight(1f))
+                                OrderBookSide(bookAsksDesc, "卖", pal.down, descending = true, modifier = Modifier.weight(1f))
                                 Spacer(Modifier.width(14.dp))
                                 OrderBookSide(book.bids, "买", pal.up, descending = false, modifier = Modifier.weight(1f))
                             }
@@ -1012,105 +1232,8 @@ fun StockScreen(
                     pal = pal,
                 )
 
-                // 只有真有值的格子才占位：指数没有市盈率/涨跌停价，以前会摆出
-                // 「市盈率TTM 0.0 / 涨停价 0.00」这种像丢数据的假数字
-                // 股息率：数据层只给「每股分红 + 会计年度」，率必须用**现价**现算 ——
-                // 缓存里存率会和屏幕上的价格对不上（每秒钟都在变）。dividendKnown=false 是
-                // 「没查到」而不是「不分红」，这时写「—」，绝不能写 0.00%（港股/报表不可达的票会全变 0）。
-                val dps = detail?.dividendPerShare ?: 0.0
-                val dividendYear = detail?.dividendYear ?: 0
-                val dividendKnown = detail?.dividendKnown == true && !referenceOnly && q?.hasPrice == true
-                val dividendYield = if (dividendKnown && dps > 0 && q != null && q.price > 0) {
-                    dps / q.price * 100.0
-                } else {
-                    null
-                }
-                val dividendText = when {
-                    dividendYield != null -> String.format(java.util.Locale.US, "%.2f%%", dividendYield)
-                    dividendKnown -> "0.00%"
-                    else -> "—"
-                }
-                // 年度比「去年」还老 = 披露过但近年没现金分红（万科A、不少周期股）；
-                // 这一年也正好是股民会怀疑"这率还能不能用"的那一年，所以必须标出来。
-                val dividendNote = when {
-                    // 拿不到年度也要说清楚"这个率是最近一个已实施年度的"，不能只留一个裸百分比
-                    // （数据侧在"只在中期分过红/次新股"时会退化成 year=0）。
-                    dividendKnown && dividendYear <= 0 && dps > 0 ->
-                        "股息率按最近一个已实施年度分红计算（年度未标注）"
-                    !dividendKnown || dividendYear <= 0 -> null
-                    else -> {
-                    val nowYear = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR)
-                        if (nowYear - dividendYear > 1) {
-                            "股息率按 $dividendYear 年度分红计算，此后未分红"
-                        } else {
-                            "股息率按 $dividendYear 年度分红（每股 ${dpsText(dps)} 元）计算"
-                        }
-                    }
-                }
-                // 港美的市值是原币种：裸「4.98万亿」会被读成人民币（AAPL 是 USD，差 7 倍）
-                val ccSuffix = currencyCode(secid)
-                // 期货没有市值/市盈率/市净率这三类股票的估值字段（制度上没有）：
-                // 真源这几项恒 0，本来就进不来；但 mock 会凭空造出来，于是样张上会出现
-                // 「螺纹钢主力 市盈率TTM 19.8」这种一眼假的数（2026-11-26 读图发现）。
-                val isFutures = marketTag(secid) == "期"
-                val fundamentals = if (q == null || isFutures) emptyList() else buildList {
-                    if (q.marketCap > 0) add("总市值" to formatAmount(q.marketCap))
-                    if (q.floatCap > 0) add("流通市值" to formatAmount(q.floatCap))
-                    // PE 三态：>0 数值 / <0 真亏损（东财 f9 可能为负，实测 1.688180 = -134.49）/
-                    // ==0 该源不给这一列（`Quote.pe` 的 0 是"没有"）。0 印「—」而不是不占格：
-
-                    if (q.pe != 0.0) {
-                        // 与 Metrics 页同口径：`q.pe` = 主源 f9 = 市盈率(动)，备用腿才补 TTM，
-                        // 同一格可能混两种口径，所以标签不写 TTM（r3s-23 / 第二轮 m-1 同型未落地处）。
-                        add("市盈率" to if (q.pe > 0) String.format(java.util.Locale.US, "%.1f", q.pe) else "亏损")
-                    }
-                    if (q.pb > 0) add("市净率" to String.format(java.util.Locale.US, "%.2f", q.pb))
-                    // 只有「查到了」才占一个格子：查不到时占位会让人以为这票 0% 分红。
-                    // 港美再收紧一档（2026-11-26 lead 裁决）：那边腿常常把「没这个字段」报成
-                    // `dividendKnown = true + 每股分红 0`（AAPL 就出现过一次 `股息率 0.00%`），
-                    // 而 0.00% 读起来是"这票不分红"——与事实相反。所以港美只在**真算出收益率**
-                    // （每股分红 > 0 且价格 > 0）时才占这一格，算不出就整格不占位。
-                    val divCellAllowed = dividendKnown && (
-                        dividendYield != null || (marketTag(secid) != "港" && marketTag(secid) != "美")
-                        )
-                    if (divCellAllowed) add("股息率" to dividendText)
-
-                }
-                val trading = if (q == null || referenceOnly) emptyList() else buildList {
-                    if (q.limitUp > 0) add("涨停价" to formatPrice(q.limitUp))
-                    if (q.limitDown > 0) add("跌停价" to formatPrice(q.limitDown))
-                    if (q.amplitude > 0) add("振幅" to String.format(java.util.Locale.US, "%.2f%%", q.amplitude))
-                    // 期货没有换手率这个字段（制度上没有），腿就算给了数也不能信；
-                    // 这一格与下方「期货没有换手率与涨跌停」的说明必须一致，否则一屏里两处口径打架。
-                    if (q.turnover > 0 && marketTag(secid) != "期") {
-                        add("换手率" to String.format(java.util.Locale.US, "%.2f%%", q.turnover))
-                    }
-                    // ── 期货专属两格（2026-11-26 数据层新增 `openInterest` / `settle`）──
-                    // 持仓量=收盘后还留着多少手，与「成交量=今天成交多少手」是两个概念，所以分两格。
-                    // 结算价 0 表示该源没给（连续合约盘中确实不提供），这时写「—」并另起一行解释，
-                    // 绝不印 `0.00`——那个 0 会被读成"结算价为零"，比不显示更糟。
-                    // 持仓量用**全数字 + 千分位**（`Units.fmtAmountFull` 就是这个格式）：
-
-                    // 缩成「111.60万手」就四舍五入了（真值 1,115,963 手）。
-                    // 期货这两格**固定占位**：腿没给就写「—」，不能因为 0 就把格子抽掉
-                    // （否则期货详情会掉进"只有一格"的薄卡，而薄卡又会把「—」念成「仅有结算价 —」）。
-                    if (isFutures) {
-                        add("持仓量" to if (q.openInterest > 0) {
-                            com.ceres.data.units.Units.fmtAmountFull(q.openInterest) + " 手"
-                        } else {
-                            "—"
-                        })
-                        add("结算价" to if (q.settle > 0) {
-                            com.ceres.data.units.Units.fmtPrice(
-                                q.settle, com.ceres.data.units.SecurityKind.FUTURES,
-                            )
-                        } else {
-                            "—"
-                        })
-                    } else if (q.openInterest > 0) {
-                        add("持仓量" to com.ceres.data.units.Units.fmtAmountFull(q.openInterest) + " 手")
-                    }
-                }
+                // 关键指标派生（dps/股息率/股息率脚注/fundamentals/trading）已上移到 StockScreen 体内，
+                // 按字段级 key remember（A-06）：同输入重组不重建、2s 报价刷新不重跑 String.format。
                 if (fundamentals.isNotEmpty() || trading.isNotEmpty()) {
                     item {
                         SectionHeader(
@@ -1344,7 +1467,7 @@ fun StockScreen(
                             amount = q?.amount ?: 0.0,
                             changePct = if (q != null && q.hasPrice && q.prevClose > 0) (q.price / q.prevClose - 1) * 100 else 0.0,
                             priceKnown = q != null && q.hasPrice && q.prevClose > 0,
-                            volRatio = volumeRatio(volBase),
+                            volRatio = volRatio,
                             currency = currencyCode(secid),
                             crossMainNet = crossCaliberMain,
                             flow = flowSnap,
@@ -1440,7 +1563,7 @@ fun StockScreen(
                 val allNews = (if (detail != null) detail.news else emptyList()) + extraNews
                 if (allNews.isNotEmpty()) {
                     item { SectionHeader("相关资讯") }
-                    items(allNews.distinctBy { it.id }, key = { it.id }) { n ->
+                    items(distinctNews, key = { it.id }) { n ->
                         Column(
                             Modifier
                                 .fillMaxWidth()
@@ -1743,8 +1866,9 @@ private fun IntradayBlock(
     chartHeight: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val pal = Pal.current
-    // 同理：分时先画本地缓存，再刷实时
-    val trendSeed = remember(secid, days) { state.repo.cachedTrends(secid, days) }
+    // 同理：分时先画本地缓存，再刷实时；A-13a：种子只取纯内存层（组合期不读盘/不解码），
+    // 内存未命中的票首帧为空（显示「正在补取…」占位），真实/磁盘数据由下面的取数补齐。
+    val trendSeed = remember(secid, days) { state.repo.cachedTrendsMemory(secid, days) }
     var trendRetry by remember(secid, days) { mutableIntStateOf(0) }
 
     // 这个页面（交易时段 10s 一档）**每次自动刷新都绕过缓存直轰源**，一直轰到离开页面为止。
@@ -1895,14 +2019,19 @@ private fun IntradayBlock(
         hasDates -> "多日"
         else -> "多日（无日期）"
     }
-    Text(
-        text = buildAnnotatedString {
-            // pal.axis 在浅色只有 ~2.8:1，这行 9.5sp 小字必须走和坐标轴同一套墨色
-            val legendInk = chartAxisInk(pal.axis, pal.grid)
+    // A-06：图例 AnnotatedString 记住（key：tag + 墨色）。原来每次重组都 buildAnnotatedString 一次。
+    // pal.axis 在浅色只有 ~2.8:1，这行 9.5sp 小字必须走和坐标轴同一套墨色。
+    val legendInk = remember(pal.axis, pal.grid) { chartAxisInk(pal.axis, pal.grid) }
+    val legendText = remember(tag, legendInk) {
+        StockDerivedProbe.intradayLegendBuilds.incrementAndGet()
+        buildAnnotatedString {
             withStyle(SpanStyle(color = legendInk, fontSize = 9.5.sp, fontFeatureSettings = "tnum")) { append(tag) }
             append("  ")
             withStyle(SpanStyle(color = legendInk, fontSize = 9.5.sp, fontFeatureSettings = "tnum")) { append("均价") }
-        },
+        }
+    }
+    Text(
+        text = legendText,
         maxLines = 1,
         softWrap = false,
         overflow = TextOverflow.Clip,
@@ -1948,6 +2077,7 @@ private fun IntradayBlock(
     }
     IntradayChart(
         points = points,
+        identityKey = "stock:$secid:${drawDays}:${clockMarket.name}",
         prevClose = base,
         upColor = pal.up,
         downColor = pal.down,
@@ -2122,7 +2252,13 @@ private fun KLineBlock(
     }
     val hasMore = shown.size >= maxOf(KLINE_PAGE, pageSize * 2) && limit < KLINE_MAX
     // 拖动后 OHLC 行要显示窗口末根，而不是永远显示最新一根
-    var winEnd by remember(shown.size) { mutableIntStateOf(shown.size) }
+    val shownSize = shown.size
+    // A-05：窗口按身份记住，数据根数变化不再重置窗口（来自 KLineChart.onWindow 回写）；
+    // 但数据缩短时必须把越界的 winEnd 钳回合法区间，否则 OHLC 行会取不到末根。
+    var winEnd by remember(secid, tab.klt) { mutableIntStateOf(shownSize) }
+    LaunchedEffect(secid, tab.klt, shownSize) {
+        if (winEnd !in 0..shownSize) winEnd = shownSize.coerceAtLeast(0)
+    }
 
     if (shown.isEmpty()) {
         // 空图不能只留一块灰：要么是取数失败（说清哪种失败 + 重试），要么是这一周期确实没有 K 线
@@ -2169,8 +2305,15 @@ private fun KLineBlock(
         liveFallback = winEnd >= shown.size,
     )
     Spacer(Modifier.height(4.dp))
+    // A-06：叠加线色的列表实例按四色记住（原来每次重组新建 listOf → KLineChart 的 tones remember
+    // key 每次都是新实例；A-07 的 tones key 依赖这里稳定）。
+    val toneColors = remember(pal.ma5, pal.ma10, pal.ma20, pal.ma60) {
+        StockDerivedProbe.toneColorsBuilds.incrementAndGet()
+        listOf(pal.ma5, pal.ma10, pal.ma20, pal.ma60)
+    }
     KLineChart(
         bars = shown,
+        identityKey = "stock:$secid:${tab.klt}",
         overlay = overlay,
         sub = sub,
         upColor = pal.up,
@@ -2178,7 +2321,7 @@ private fun KLineBlock(
         gridColor = pal.grid,
         axisColor = chartAxisInk(pal.axis, pal.grid),
         backdrop = MaterialTheme.colorScheme.surfaceContainerLow,
-        toneColors = listOf(pal.ma5, pal.ma10, pal.ma20, pal.ma60),
+        toneColors = toneColors,
         ma60Color = pal.ma60,
         volumeUnit = (shown.lastOrNull()?.volumeUnit ?: VolumeUnit.HANDS).zh,
         showTd = showTd,
@@ -2240,7 +2383,13 @@ private fun OhlcStrip(
         v < prevClose -> pal.down
         else -> dim
     }
-    val text = buildAnnotatedString {
+    // A-06：读数行 AnnotatedString 记住（key = 这一行真正读到的全部输入：bar、prevClose、兜底量额、
+    // 币种、是否最后一根兜底、涨跌色/中性墨色）。原来每次重组（含 2s 报价刷新）都重建一次。
+    val text = remember(
+        bar, prevClose, quoteAmount, quoteHands, currency, liveFallback, pal.up, pal.down, dim,
+    ) {
+        StockDerivedProbe.ohlcStripBuilds.incrementAndGet()
+        buildAnnotatedString {
         fun seg(label: String, value: String, color: Color) {
             withStyle(SpanStyle(color = dim, fontSize = 10.sp)) { append(label) }
             withStyle(SpanStyle(color = color, fontSize = 10.sp, fontFeatureSettings = "tnum")) { append(value) }
@@ -2266,6 +2415,7 @@ private fun OhlcStrip(
                     else -> formatAmount(amt)
                 },
             )
+        }
         }
     }
     Text(text, maxLines = 1, softWrap = false, style = TextStyle(fontSize = 10.sp, lineHeight = 13.sp))

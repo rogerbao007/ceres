@@ -408,6 +408,29 @@ object Units {
     const val DASH = "—"
 
     /**
+     * A-10：定点小数格式化 —— `String.format(Locale.ROOT, "%.<d>f", v)` 的逐字节等价替代。
+     *
+     * 为什么换掉 `String.format`：每调一次就新建 `Formatter`、解析格式串、查 Locale 符号表；
+     * 自选/行情列表一屏十几行的价格/涨跌/额全走这里（3s 档一刷新就是每行 2–3 次）。
+     * 实测（JVM，30 万次随机小数）：`String.format` ≈ 2.9–5.2µs/次，
+     * `BigDecimal.valueOf(v).setScale(d, HALF_UP).toPlainString()` ≈ 0.9–1.5µs/次（≈3.3×），
+     * 且 2.35M 组值逐字节一致（`QuoteRowTextProbe` 用 10 万组随机 + 边界值比对钉住）。
+     *
+     * 为什么不用 `DecimalFormat` 单例：它对 double 按**二进制精确值**舍入，而 `Formatter(%f)`
+     * 按 `Double.toString` 的最短十进制表示舍入 —— 实测 2.1M 组里 704 组不同
+     * （如 34.65 打 1 位：Formatter `34.7`、DecimalFormat `34.6`）。要逐字节等价必须走
+     * `BigDecimal.valueOf`（内部即 `Double.toString`）。
+     *
+     * 负零：`Formatter` 把「负值舍入到 0」打成 `-0.00`，BigDecimal 只给 `0.00` —— 这里按原行为补负号。
+     */
+    private fun fixed(d: Int, v: Double): String {
+        val b = java.math.BigDecimal.valueOf(v).setScale(d, java.math.RoundingMode.HALF_UP)
+        val s = b.toPlainString()
+        val neg = (java.lang.Double.doubleToRawLongBits(v) and Long.MIN_VALUE) != 0L
+        return if (neg && b.signum() == 0 && !s.startsWith("-")) "-$s" else s
+    }
+
+    /**
      * secid → 品种类别。
      *
      * 判据只依赖代码本身（不查表、不发请求）：`11/12` 开头是转债（沪 110/113、深 123/127/128），
@@ -468,7 +491,7 @@ object Units {
         if (kind == SecurityKind.STOCK) {
             digits = (digitsOverride ?: digits).coerceIn(2, 3)
         }
-        return String.format(java.util.Locale.ROOT, "%.${digits}f", value)
+        return fixed(digits, value)
     }
 
     /** 带 secid 的便捷重载：位数按 [kindOf] 自动判（转债 4 位、ETF 3 位）。 */
@@ -480,7 +503,7 @@ object Units {
             SecurityKind.STOCK -> (digitsOverride ?: kind.digits).coerceIn(2, 3)
             else -> kind.digits
         }
-        return String.format(java.util.Locale.ROOT, "%.${digits}f", value)
+        return fixed(digits, value)
     }
 
     /**
@@ -492,7 +515,7 @@ object Units {
      */
     fun fmtFundNav(value: Double): String {
         if (!value.isFinite()) return DASH
-        return String.format(java.util.Locale.ROOT, "%.4f", value)
+        return fixed(4, value)
     }
 
     /**
@@ -505,15 +528,15 @@ object Units {
         val d = digits.coerceIn(0, 4)
         // 负零要按平盘处理：`String.format("%.2f", -0.0)` 给 `-0.00`，
         // 单独带符号时就是 `-0.00%` —— 屏幕上看起来像"跌了"，实际是平盘。
-        if (value == 0.0) return String.format(java.util.Locale.ROOT, "%.${d}f%%", 0.0)
-        val pattern = if (withSign) "%+.${d}f%%" else "%.${d}f%%"
-        return String.format(java.util.Locale.ROOT, pattern, value)
+        if (value == 0.0) return fixed(d, 0.0) + "%"
+        val body = fixed(d, value)
+        return if (withSign && value > 0) "+$body%" else "$body%"
     }
 
 
     fun fmtAmplitude(value: Double, digits: Int = 2): String {
         if (!value.isFinite()) return DASH
-        return String.format(java.util.Locale.ROOT, "%.${digits.coerceIn(0, 4)}f%%", value)
+        return fixed(digits.coerceIn(0, 4), value) + "%"
     }
 
     /**
@@ -526,7 +549,7 @@ object Units {
     fun fmtCompact(value: Double, digits: Int = 2): String {
         if (!value.isFinite()) return DASH
         val d = digits.coerceIn(0, 4)
-        var out = String.format(java.util.Locale.ROOT, "%.${d}f", value)
+        var out = fixed(d, value)
         if (out.contains('.')) out = out.trimEnd('0').trimEnd('.')
         return out
     }
@@ -545,7 +568,7 @@ object Units {
     /** 不带百分号的百分比（`换手 1.75` 这种拼接用）；位数同上。 */
     fun fmtPctBare(value: Double, digits: Int = 2): String {
         if (!value.isFinite()) return DASH
-        return String.format(java.util.Locale.ROOT, "%.${digits.coerceIn(0, 4)}f", value)
+        return fixed(digits.coerceIn(0, 4), value)
     }
 
     /**
@@ -614,9 +637,9 @@ object Units {
 
     fun fmtHands(hands: Double): String = when {
         !hands.isFinite() -> DASH
-        hands >= 1e8 -> String.format(java.util.Locale.US, "%.2f亿手", hands / 1e8)
-        hands >= 1e4 -> String.format(java.util.Locale.US, "%.1f万手", hands / 1e4)
-        else -> String.format(java.util.Locale.US, "%.0f手", hands)
+        hands >= 1e8 -> fixed(2, hands / 1e8) + "亿手"
+        hands >= 1e4 -> fixed(1, hands / 1e4) + "万手"
+        else -> fixed(0, hands) + "手"
     }
 
 

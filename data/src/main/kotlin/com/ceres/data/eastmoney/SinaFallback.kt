@@ -1,4 +1,5 @@
 package com.ceres.data.eastmoney
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Board
 import com.ceres.data.BoardCodeKind
@@ -138,9 +139,9 @@ internal object Sina {
             if (inner.isEmpty()) continue
             val f = inner.split(',')
             if (f.size < 32) continue
-            val volumeShares = f[8].toDoubleOrNull() ?: 0.0
-            val price = f[3].toDoubleOrNull() ?: 0.0
-            val prev = f[2].toDoubleOrNull() ?: 0.0
+            val volumeShares = FastDouble.parse(f[8]) ?: 0.0
+            val price = FastDouble.parse(f[3]) ?: 0.0
+            val prev = FastDouble.parse(f[2]) ?: 0.0
             // 同上：新浪的 "var hq_str_sh600519" 变量名就是身份；认不出就丢，不猜。
             val knownSina = secidByCode[varName]
             if (knownSina == null) {
@@ -154,7 +155,7 @@ internal object Sina {
             }
             val secid = knownSina
             // 成交量（手）与成交额（元）先算出来：停牌判定要用它们，不能只在 Quote 里内联。
-            val amtYuan = f[9].toDoubleOrNull() ?: 0.0
+            val amtYuan = FastDouble.parse(f[9]) ?: 0.0
             val volLots = if (Units.isConvertibleBond(secid)) {
                 val viaAmount = Units.bondLotsFromAmount(amtYuan, price)
                 if (viaAmount > 0.0) viaAmount else Units.bondSheetsToLots(volumeShares)
@@ -169,9 +170,9 @@ internal object Sina {
                     name = f[0],
                     price = price,
                     prevClose = prev,
-                    open = f[1].toDoubleOrNull() ?: price,
-                    high = f[4].toDoubleOrNull() ?: price,
-                    low = f[5].toDoubleOrNull() ?: price,
+                    open = FastDouble.parse(f[1]) ?: price,
+                    high = FastDouble.parse(f[4]) ?: price,
+                    low = FastDouble.parse(f[5]) ?: price,
                     // 股 -> 手。**转债不能一律 /100**（2026-12-11 盘中实测）：
                     //   深债 123291 新浪 vol=143794、amt=18,991,089.68、amt÷vol=132.07≈现价
                     //   ⇒ 它给的是「张」，1 手 = 10 张，按 100 算会把成交量印小 10 倍；
@@ -213,10 +214,10 @@ internal object Sina {
             val bids = ArrayList<BookLevel>()
             val asks = ArrayList<BookLevel>()
             for (i in 0 until 5) {
-                val bv = (f[10 + i * 2].toDoubleOrNull() ?: 0.0) / 100.0
-                val bp = f[11 + i * 2].toDoubleOrNull() ?: 0.0
-                val av = (f[20 + i * 2].toDoubleOrNull() ?: 0.0) / 100.0
-                val ap = f[21 + i * 2].toDoubleOrNull() ?: 0.0
+                val bv = (FastDouble.parse(f[10 + i * 2]) ?: 0.0) / 100.0
+                val bp = FastDouble.parse(f[11 + i * 2]) ?: 0.0
+                val av = (FastDouble.parse(f[20 + i * 2]) ?: 0.0) / 100.0
+                val ap = FastDouble.parse(f[21 + i * 2]) ?: 0.0
                 if (bp > 0.0) bids.add(BookLevel(bp, bv))
                 if (ap > 0.0) asks.add(BookLevel(ap, av))
             }
@@ -266,13 +267,13 @@ internal object Sina {
                 Board(
                     code = f[0],
                     name = f[1],
-                    pct = f[5].toDoubleOrNull() ?: 0.0,
+                    pct = FastDouble.parse(f[5]) ?: 0.0,
                     upCount = 0,
                     downCount = 0,
                     leaderName = f[12],
-                    leaderPct = f[9].toDoubleOrNull() ?: 0.0,
+                    leaderPct = FastDouble.parse(f[9]) ?: 0.0,
                     netInflow = 0.0,
-                    amount = f[7].toDoubleOrNull() ?: 0.0,   // fields[7] = 板块成交额（元）
+                    amount = FastDouble.parse(f[7]) ?: 0.0,   // fields[7] = 板块成交额（元）
                     // B-04：新浪板块码是 new_/gn_ 拼音码，不是东财 BK 码 —— 显式声明，别让
                     // `constituents()` 拿它去问 clist（它只能问 b:<code>）。
                     codeKind = BoardCodeKind.SINA,

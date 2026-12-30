@@ -7,6 +7,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.ceres.data.Result
 import com.ceres.data.clock.MarketClock
@@ -16,8 +18,10 @@ import com.ceres.ui.theme.DisplayPrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 
 
 object PollPolicy {
@@ -109,7 +113,8 @@ object PollPolicy {
  * 2. 桌面渲染里即使有 owner 也永远不会走到 RESUMED，所以用"**见过 RESUMED 之后才算数**"的判据：
  *    没见过（或拿不到 owner）就一律当可见，避免把预览卡成空白。
  */
-private class VisibilityGate {
+/** A-01 尾巴：market 页自实现的 rememberDataWithRetry 复用同一个闸门（见 MarketScreen.kt）。 */
+internal class VisibilityGate {
     private var sawResumed = false
 
     fun isVisible(owner: Lifecycle?): Boolean {
@@ -120,6 +125,35 @@ private class VisibilityGate {
             return true
         }
         return !sawResumed
+    }
+
+    /**
+     * A-01：看不见时**挂起**（订阅 lifecycle 事件），不再每 2 秒醒一次轮询。
+     * 回前台（RESUMED）即返回；owner 为 null（离屏预览）/读状态抛异常/加观察者失败 → 视为可见直接返回
+     * （绝不死等：桌面渲染永远到不了 RESUMED，预览不能被卡成空白）。取消时摘掉观察者。
+     */
+    suspend fun awaitVisible(owner: Lifecycle?) {
+        if (owner == null || isVisible(owner)) return
+        suspendCancellableCoroutine<Unit> { cont ->
+            val obs = object : LifecycleEventObserver {
+                override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
+                    if (cont.isActive && isVisible(owner)) {
+                        runCatching { owner.removeObserver(this) }
+                        cont.resume(Unit)
+                    }
+                }
+            }
+            if (runCatching { owner.addObserver(obs) }.isFailure) {
+                if (cont.isActive) cont.resume(Unit)
+                return@suspendCancellableCoroutine
+            }
+            cont.invokeOnCancellation { runCatching { owner.removeObserver(obs) } }
+            // addObserver 会同步补发当前状态的事件；再查一次兜底（期间已回到 RESUMED）
+            if (cont.isActive && isVisible(owner)) {
+                runCatching { owner.removeObserver(obs) }
+                cont.resume(Unit)
+            }
+        }
     }
 }
 
@@ -144,9 +178,25 @@ fun <T> rememberData(
     dataset: com.ceres.data.perf.DayPolicy.Dataset? = null,
 
     market: MarketClock.ClockMarket = MarketClock.ClockMarket.CN,
+    /**
+     * A 方案（页面保活）的稳定键：非空才参与「离开再回来首帧不重取」。
+     * 必须稳定、含市场与类别/标的、**不含** retryTick/size；null = 老行为（每次重建都取一次）。
+     */
+    retainKey: String? = null,
     block: suspend () -> Result<T>,
 ): T {
-    var value by remember(key) { mutableStateOf(initial) }
+    val pageGate = LocalPageGate.current
+    val rk = retainKey?.takeIf { PageRetain.enabled }
+    // 回页首帧：只有「数据晚于最近收盘且市场不在动」才拿保活值当初值并跳过首轮取数
+    val retained = remember(rk) {
+        if (rk == null) null else PageRetain.getWithTime(rk)?.takeIf { (_, at) ->
+            shouldSkipFirstFetch(true, market, at, PageRetain.now())
+        }
+    }
+    @Suppress("UNCHECKED_CAST")
+    var value by remember(key, rk) { mutableStateOf(if (retained != null) retained.first as T else initial) }
+    // 本组合生命周期的首轮是否已消费（skip 只许用一次；首轮无论 skip 还是 fetch 都置 true —— B-1）
+    val skipConsumed = remember(rk) { booleanArrayOf(false) }
     val period = if (refreshSeconds > 0) refreshSeconds else 0
     val gate = remember(key) { VisibilityGate() }
     // 离屏预览（:preview 的 ImageComposeScene）里没人 provide LocalLifecycleOwner，
@@ -154,24 +204,34 @@ fun <T> rememberData(
     // 读失败按 null 处理：VisibilityGate 对 null 一律当"可见"，真机行为不变。
     val owner = runCatching { LocalLifecycleOwner.current }.getOrNull()
     val latestBlock by androidx.compose.runtime.rememberUpdatedState(block)
-    LaunchedEffect(key, period, dataset, market) {
+    LaunchedEffect(key, period, dataset, market, rk) {
         var first = true
         var missStreak = 0
         while (true) {
-            if (!gate.isVisible(owner?.lifecycle)) {
-                // 后台/锁屏：不发请求，但保持循环——回到前台立刻恢复，不用等重组
-                delay(2_000L)
-                continue
+            if (pageGate?.active == false || !gate.isVisible(owner?.lifecycle)) {
+                // A-01 唤醒式等待（不再每 2s 醒来轮询）：
+                // 被保活的隐藏 tab 挂起在 gate 上（切回 tab 即醒）；后台/锁屏挂起在 lifecycle 事件上（回前台即醒）。
+                // pageGate == null（非 tab 路由/预览/探针）视为可见，直接放行。
+                awaitPageActive(pageGate)
+                gate.awaitVisible(owner?.lifecycle)
             }
             val st = MarketClock.sessionState(market)
             // 变化率反馈（调度引擎 ⑤）：连续若干轮"值没变"就把这条数据集的间隔放长，
 
             val eff = cadenceAdjusted(PollPolicy.effectivePeriod(period, st, dataset, market), dataset, market)
-            if (eff > 0 || first || missStreak in 1..2) {
-                when (val result = withContext(Dispatchers.IO) { latestBlock() }) {
+            if (first && rk != null && !skipConsumed[0] && retained != null) {
+                // 回页首帧：保活值已晚于最近收盘、市场不在动 → 不取数（A 方案）
+                skipConsumed[0] = true
+                first = false
+                com.ceres.data.perf.StartupSignal.markReady("load-retained")
+            } else if (eff > 0 || first || missStreak in 1..2) {
+                val epochAt = PageRetain.epoch
+                val result = withContext(Dispatchers.IO) { latestBlock() }
+                when (result) {
                     is Result.Ok -> {
                         if (result.value != null) value = result.value
                         missStreak = 0
+                        if (rk != null && PageRetain.epoch == epochAt) PageRetain.put(rk, result.value, PageRetain.now())
                     }
                     is Result.Err -> missStreak++
                 }
@@ -179,8 +239,9 @@ fun <T> rememberData(
                 // 也不能让开屏一直挡着）。开屏浮层的 isReady 读的就是这个信号。
                 if (first) {
                     com.ceres.data.perf.StartupSignal.markReady(if (missStreak == 0) "load" else "load-err")
+                    first = false
+                    skipConsumed[0] = true
                 }
-                first = false
             }
             // 盘外失败只补两次；无关脉冲不能跳过退避或提前打破预热档位。
             val sleep = PollPolicy.nextWaitMs(eff, st, missStreak)
@@ -209,8 +270,9 @@ fun <T> rememberLiveData(
     initial: T,
     dataset: com.ceres.data.perf.DayPolicy.Dataset? = null,
     market: MarketClock.ClockMarket = MarketClock.ClockMarket.CN,
+    retainKey: String? = null,
     block: suspend () -> Result<T>,
-): T = rememberData(key, initial, DisplayPrefs.quoteRefreshSeconds, dataset, market, block)
+): T = rememberData(key, initial, DisplayPrefs.quoteRefreshSeconds, dataset, market, retainKey, block)
 
 /**
  * 三态版 [rememberLiveData]：除了数值，还把「是不是首载中」与「最后一次失败原因」交出来。
@@ -225,8 +287,9 @@ fun <T> rememberLiveDataState(
     initial: T,
     dataset: com.ceres.data.perf.DayPolicy.Dataset? = null,
     market: MarketClock.ClockMarket = MarketClock.ClockMarket.CN,
+    retainKey: String? = null,
     block: suspend () -> Result<T>,
-): DataState<T> = rememberDataState(key, initial, DisplayPrefs.quoteRefreshSeconds, dataset, market, block)
+): DataState<T> = rememberDataState(key, initial, DisplayPrefs.quoteRefreshSeconds, dataset, market, retainKey, block)
 
 
 @Composable
@@ -236,11 +299,14 @@ fun <T> rememberDataWithError(
     dataset: com.ceres.data.perf.DayPolicy.Dataset? = null,
     block: suspend () -> Result<T>,
 ): Pair<T, String?> {
+    val pageGate = LocalPageGate.current
     var value by remember(key) { mutableStateOf(initial) }
     var error by remember(key) { mutableStateOf<String?>(null) }
     LaunchedEffect(key, dataset) {
         var first = true
         while (true) {
+            // A-01：隐藏 tab 挂起等待（null 视为可见，不死等）
+            awaitPageActive(pageGate)
             val seen = com.ceres.data.DataPulse.tick.value
             val r = withContext(Dispatchers.IO) { block() }
             when (r) {
@@ -278,11 +344,14 @@ fun <T> rememberDataWithError(
     datasets: Collection<com.ceres.data.perf.DayPolicy.Dataset>,
     block: suspend () -> Result<T>,
 ): Pair<T, String?> {
+    val pageGate = LocalPageGate.current
     var value by remember(key) { mutableStateOf(initial) }
     var error by remember(key) { mutableStateOf<String?>(null) }
     LaunchedEffect(key, datasets.toList()) {
         var first = true
         while (true) {
+            // A-01：隐藏 tab 挂起等待（null 视为可见，不死等）
+            awaitPageActive(pageGate)
             val seen = com.ceres.data.DataPulse.tick.value
             val r = withContext(Dispatchers.IO) { block() }
             when (r) {
@@ -311,8 +380,17 @@ fun <T> rememberDataWithError(
  * 板块页因此出现过「成分股 · 加载中」与「数据源暂不可用」同屏共存，真失败时"加载中"永不消失。
  * [value] 仍是"上一次的好值"（失败不闪空），[loading] 只在**首次**没有数据时为 true，
  * [error] 是最后一次失败的原因（成功后清空）。
+ *
+ * [stale]（A-02 保活页旧数据契约）：被 [TabKeepAlive] 保活隐藏 / 切后台后回到前台，
+ * 在恢复后的首轮刷新**成功**之前为 true —— 此时 [value] 是离开前的旧值，调用方必须同屏标陈旧
+ * 或数据时间，不能把旧值当新值展示。盘外本轮不重取（旧值就是收盘后的当前值）时不标；Err 时保持 true。
  */
-data class DataState<T>(val value: T, val loading: Boolean, val error: String?)
+data class DataState<T>(
+    val value: T,
+    val loading: Boolean,
+    val error: String?,
+    val stale: Boolean = false,
+)
 
 /** 三态版 [rememberData]：轮询模式下失败不清空 [DataState.value]。 */
 @Composable
@@ -323,11 +401,25 @@ fun <T> rememberDataState(
     /** 同 [rememberData]：只有知道数据集时才受「今日策略」约束，null ＝ 老行为。 */
     dataset: com.ceres.data.perf.DayPolicy.Dataset? = null,
     market: MarketClock.ClockMarket = MarketClock.ClockMarket.CN,
+    /** 同 [rememberData]：A 方案保活键；null = 老行为。 */
+    retainKey: String? = null,
     block: suspend () -> Result<T>,
 ): DataState<T> {
-    var value by remember(key) { mutableStateOf(initial) }
-    var loadedOnce by remember(key) { mutableStateOf(false) }
-    var error by remember(key) { mutableStateOf<String?>(null) }
+    val pageGate = LocalPageGate.current
+    val rk = retainKey?.takeIf { PageRetain.enabled }
+    val retained = remember(rk) {
+        if (rk == null) null else PageRetain.getWithTime(rk)?.takeIf { (_, at) ->
+            shouldSkipFirstFetch(true, market, at, PageRetain.now())
+        }
+    }
+    @Suppress("UNCHECKED_CAST")
+    var value by remember(key, rk) { mutableStateOf(if (retained != null) retained.first as T else initial) }
+    // 保活命中时首帧就有值：不算 loading（H4）
+    var loadedOnce by remember(key, rk) { mutableStateOf(retained != null) }
+    var error by remember(key, rk) { mutableStateOf<String?>(null) }
+    // A-02：保活/后台回来后的旧值标记（见 DataState.stale 注释）
+    var stale by remember(key, rk) { mutableStateOf(false) }
+    val skipConsumed = remember(rk) { booleanArrayOf(false) }
     val period = if (refreshSeconds > 0) refreshSeconds else 0
     val gate = remember(key) { VisibilityGate() }
     // 离屏预览（:preview 的 ImageComposeScene）里没人 provide LocalLifecycleOwner，
@@ -335,24 +427,40 @@ fun <T> rememberDataState(
     // 读失败按 null 处理：VisibilityGate 对 null 一律当"可见"，真机行为不变。
     val owner = runCatching { LocalLifecycleOwner.current }.getOrNull()
     val latestBlock by androidx.compose.runtime.rememberUpdatedState(block)
-    LaunchedEffect(key, period, dataset, market) {
+    LaunchedEffect(key, period, dataset, market, rk) {
         var first = true
         var missStreak = 0
         while (true) {
-            if (!gate.isVisible(owner?.lifecycle)) {
-                delay(2_000L)
-                continue
+            var resumed = false
+            if (pageGate?.active == false || !gate.isVisible(owner?.lifecycle)) {
+                // A-01 唤醒式等待（同 rememberData）
+                awaitPageActive(pageGate)
+                gate.awaitVisible(owner?.lifecycle)
+                resumed = true
             }
             val st = MarketClock.sessionState(market)
             val eff = cadenceAdjusted(PollPolicy.effectivePeriod(period, st, dataset, market), dataset, market)
-            if (eff > 0 || first || missStreak in 1..2) {
+            val skipRetained = first && rk != null && !skipConsumed[0] && retained != null
+            if (resumed) {
+                // 回页旧值：本轮真的会重取（交易档/首轮/缺数据重试）才标陈旧，直到 Ok 才清；
+                // 盘外不重取时旧值就是当前值，不标（否则「正在刷新」是假话）。
+                stale = resumedStale(skipRetained, eff, first, missStreak)
+            }
+            if (skipRetained) {
+                skipConsumed[0] = true
+                first = false
+                com.ceres.data.perf.StartupSignal.markReady("load-retained")
+            } else if (eff > 0 || first || missStreak in 1..2) {
+                val epochAt = PageRetain.epoch
                 val r = withContext(Dispatchers.IO) { latestBlock() }
                 when (r) {
                     is Result.Ok -> {
                         value = r.value
                         loadedOnce = true
                         error = null
+                        stale = false
                         missStreak = 0
+                        if (rk != null && PageRetain.epoch == epochAt) PageRetain.put(rk, r.value, PageRetain.now())
                     }
                     is Result.Err -> {
                         error = r.message.ifBlank { "数据源暂不可达" }
@@ -361,8 +469,9 @@ fun <T> rememberDataState(
                 }
                 if (first) {
                     com.ceres.data.perf.StartupSignal.markReady(if (r is Result.Ok) "load" else "load-err")
+                    first = false
+                    skipConsumed[0] = true
                 }
-                first = false
             }
             // 盘外失败只补两次；无关脉冲不能跳过退避或提前打破预热档位。
             val sleep = PollPolicy.nextWaitMs(eff, st, missStreak)
@@ -380,7 +489,7 @@ fun <T> rememberDataState(
             }
         }
     }
-    return DataState(value, loading = !loadedOnce, error = error)
+    return DataState(value, loading = !loadedOnce, error = error, stale = stale)
 }
 
 /**
@@ -399,3 +508,14 @@ private fun cadenceAdjusted(
 } else {
     com.ceres.data.perf.Cadence.periodFor(dataset.name, market.name, base)
 }
+
+/**
+ * A-02 保活页旧数据契约的判据（纯函数，探针可断言）：被保活隐藏 / 切后台后回到前台的这一轮，
+ * 要不要把 rememberDataState 的旧值标成 `stale`。
+ *
+ * 只有这一轮**真的会重取**才标（交易档 `eff > 0` / 首轮 / 缺数据重试 `missStreak in 1..2`）——
+ * 盘外 `eff == 0` 且已有数据时不重取，旧值就是收盘后的当前值，标「正在刷新」是假话。
+ * 保活首帧跳过取数（`skipRetained`）时也不标。
+ */
+internal fun resumedStale(skipRetained: Boolean, eff: Int, first: Boolean, missStreak: Int): Boolean =
+    !skipRetained && (eff > 0 || first || missStreak in 1..2)

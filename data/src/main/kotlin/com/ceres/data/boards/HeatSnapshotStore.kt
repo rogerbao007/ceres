@@ -1,4 +1,5 @@
 package com.ceres.data.boards
+import com.ceres.data.units.FastDouble
 
 import java.io.File
 
@@ -129,18 +130,18 @@ object HeatSnapshotStore {
                     "G" -> {
                         flush()
                         if (p.size < 5) continue
-                        head = arrayOf(p[1], p[2], p[3].toDoubleOrNull() ?: 0.0, p[4] == "true")
+                        head = arrayOf(p[1], p[2], FastDouble.parse(p[3]) ?: 0.0, p[4] == "true")
                     }
                     "S" -> {
                         if (head == null || p.size < 10) continue
                         members.add(
                             HeatSnapStock(
                                 secid = p[1], code = p[2], name = p[3],
-                                price = p[4].toDoubleOrNull() ?: 0.0,
-                                prevClose = p[5].toDoubleOrNull() ?: 0.0,
+                                price = FastDouble.parse(p[4]) ?: 0.0,
+                                prevClose = FastDouble.parse(p[5]) ?: 0.0,
                                 // 涨跌幅不落盘：由 price/prevClose 现算（落一份等于把当时的算法冻进磁盘）
-                                amount = p[6].toDoubleOrNull() ?: 0.0,
-                                marketCap = p[7].toDoubleOrNull() ?: 0.0,
+                                amount = FastDouble.parse(p[6]) ?: 0.0,
+                                marketCap = FastDouble.parse(p[7]) ?: 0.0,
                                 quoteAt = p[8].toLongOrNull() ?: 0L,
                                 stale = p[9] == "true",
                             ),

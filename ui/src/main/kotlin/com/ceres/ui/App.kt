@@ -37,6 +37,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -400,6 +401,8 @@ class AppState(
         if (nowMs - lastMarketSwitchAt < 500L) return
         lastMarketSwitchAt = nowMs
         WatchlistStorage.save(MarketMode.fromKey(market), book)
+        // 切市场：上一个市场的保活速记不能拿来当新市场的首帧
+        com.ceres.ui.component.PageRetain.clear()
         DisplayPrefs.marketMode = target
         DisplayPrefs.save()
         // 池子跟自选一样按市场隔离（1.9.48）：切市场要把池子的键前缀一起切，
@@ -469,6 +472,7 @@ class AppState(
         // `PoolStore.market` 只在 setMarket() 和本类 init 里对齐过，恢复走的是另一条路径，
         // 不补这一行就会出现"自选已经切到港股，量化池还在读 A 股的键"（1.9.48 分市场那次的同型漏口）。
         com.ceres.ui.quant.PoolStore.market = MarketMode.fromKey(DisplayPrefs.marketMode)
+        com.ceres.ui.component.PageRetain.clear()
         book = WatchlistStorage.load(MarketMode.fromKey(DisplayPrefs.marketMode))
         category = null
         syncWatchlist()
@@ -493,6 +497,8 @@ class AppState(
     val watchlist = mutableStateListOf<String>()
 
     init {
+        // 新 AppState（新进程/新预览实例）不带上一轮的页面保活速记
+        com.ceres.ui.component.PageRetain.clear()
         syncWatchlist()
         // 进程启动时把池子的市场前缀对齐到当前市场（`PoolStore.market` 默认 CN，
 
@@ -1034,9 +1040,42 @@ fun App(state: AppState, authorAvatar: androidx.compose.ui.graphics.ImageBitmap?
                 // A 股专属页面。这一道 `if` 是**最后一道保险**：只要路由依赖 A 股能力且当前不是 CN，
                 // 就统一渲染兜底页（`CnOnlyUnavailable`），而不是让整套 A 股判据在美股下继续可点。
                 val gate = routeCnOnly(state.current)
-                if (gate != null && !marketHasCnOnly(state.market)) {
-                    com.ceres.ui.screen.CnOnlyUnavailable(state, gate) { state.back() }
-                } else when (val r = state.current) {
+                val gateShown = gate != null && !marketHasCnOnly(state.market)
+
+                // 切 tab 不销毁页面（保滚动/筛选/展开态，也不再重建整棵组合树）；隐藏的 tab 不测量不绘制，
+                // 它的取数循环靠 `LocalPageGate` 停住（见 component/PageRetain.kt）。
+                // A-13b：tabsFor 只读 state.market（CN 才有「量化」）——每次重组新建 List 没有意义，
+                // 且每次都是新引用会让下游记住 key 的调用全部失效。按 market 记住（切换市场才重建）。
+                val tabsMarket = state.market
+                val tabsNow = remember(tabsMarket) { tabsFor(state).map { it.first } }
+                val currentTab = tabsNow.firstOrNull { it == state.current }
+                val visitedTabs = remember { androidx.compose.runtime.mutableStateListOf<Route>() }
+                androidx.compose.runtime.SideEffect {
+                    if (currentTab != null && currentTab !in visitedTabs) visitedTabs.add(currentTab)
+                    if (visitedTabs.any { it !in tabsNow }) visitedTabs.retainAll(tabsNow.toSet())
+                }
+                // A-02：Route.Stock 单槽保活（LRU=1）。非 tab 路由里**只保个股页** —— 从个股页进
+                // 指标 / 全屏图 / 资讯 / 设置再返回，不丢 remember（列表位置、周期/指标、图表包、滚动位置）。
+                // 白名单之外的路由不保活：ChartFull 有 drawings/画线态、Bond 有 backInterceptor
+                // （隐藏着会抢系统返回）、Settings/Analysis/Metrics 都是重组合页面。
+                // 内存：单槽只多留一只票的组合树 + remember（估 ≤2.0MB，未实测）；回 tab 根/清栈即释放；
+                // 同槽换票（左右滑切票）时 key 变化 → 旧槽整棵销毁重建。
+                val stockKeep = remember { mutableStateOf<Route.Stock?>(null) }
+                val currentRoute = state.current
+                val keptStock: Route.Stock? = when {
+                    currentTab != null -> null
+                    currentRoute is Route.Stock -> currentRoute
+                    else -> stockKeep.value
+                }
+                androidx.compose.runtime.SideEffect {
+                    stockKeep.value = when {
+                        currentTab != null -> null
+                        currentRoute is Route.Stock -> currentRoute
+                        else -> stockKeep.value
+                    }
+                }
+                val renderRoute: @Composable (Route) -> Unit = { r ->
+                    when (r) {
                     Route.Watchlist -> WatchlistScreen(state, previewDragIndex, previewDragShift)
                     Route.Market -> MarketScreen(state)
                     Route.Discover -> DiscoverScreen(state)
@@ -1065,7 +1104,8 @@ fun App(state: AppState, authorAvatar: androidx.compose.ui.graphics.ImageBitmap?
                         // 预览专用：previewState 里 settings-perf 之类的名字把某一组直接展开，
                         // 否则离屏截图只能看到两组折叠头，"设置页里到底有没有这块"无法核校。
                         // 真机侧也有一处用途：我的页「外观材质」那一行点进来直接展开该组。
-                        initiallyOpen = previewOpenGroups + r.open,
+                        // A-01：参数对象 remember(route)（每次重组新建 Set 会让 SettingsScreen 无法跳过）
+                        initiallyOpen = remember(r, previewOpenGroups) { previewOpenGroups + r.open },
                     )
                     is Route.Fund -> FundScreen(state, r.code ?: previewFundCode)
                     Route.About -> AboutScreen(state, authorAvatar)
@@ -1101,7 +1141,10 @@ fun App(state: AppState, authorAvatar: androidx.compose.ui.graphics.ImageBitmap?
                                 focusName = r.name,
                                 initialScope = r.scope,
                                 // 两路兼容：新载荷优先（顺序即名次），旧入口只给 secids 时照旧。
-                                initialTargets = r.quantHits.map { it.secid }.ifEmpty { r.quantSecids },
+                                // A-01：参数列表 remember(route)，不再每次重组新建 List
+                                initialTargets = remember(r.quantHits, r.quantSecids) {
+                                    r.quantHits.map { it.secid }.ifEmpty { r.quantSecids }
+                                },
                                 initialHits = r.quantHits,
                                 initialTotalHits = r.quantTotalHits,
                                 focusBoard = r.boardCode?.let { code -> code to (r.boardName ?: "") },
@@ -1164,6 +1207,30 @@ fun App(state: AppState, authorAvatar: androidx.compose.ui.graphics.ImageBitmap?
                         onEdgeBounce = { _ -> },
                     )
                     is Route.Board -> BoardScreen(state, r.code, r.name)
+                    }
+                }
+                visitedTabs.forEach { tab ->
+                    if (tab in tabsNow) {
+                        androidx.compose.runtime.key(tab) {
+                            com.ceres.ui.component.TabKeepAlive(active = !gateShown && tab == currentTab) {
+                                renderRoute(tab)
+                            }
+                        }
+                    }
+                }
+                if (gateShown) {
+                    com.ceres.ui.screen.CnOnlyUnavailable(state, gate!!) { state.back() }
+                } else if (currentTab == null) {
+                    // A-02：个股单槽（上面压着 Metrics/ChartFull/资讯/设置时隐藏：active=false → 取数挂起、
+                    // 不测量不绘制；回页置 active=true 恢复，rememberDataState 的旧值由 stale 标陈旧）
+                    keptStock?.let { kept ->
+                        androidx.compose.runtime.key(kept) {
+                            com.ceres.ui.component.TabKeepAlive(active = currentRoute == kept) {
+                                renderRoute(kept)
+                            }
+                        }
+                    }
+                    if (currentRoute != keptStock) renderRoute(currentRoute)
                 }
             }
             } // ResponsiveFrame（大屏限宽/居中的闭括号）
@@ -2216,6 +2283,12 @@ fun CeresRoot(
     authorAvatar: androidx.compose.ui.graphics.ImageBitmap? = null,
 ) {
     bindDataHostsOnce()
+    // B13：UI 侧的计算型缓存持有者（A-03 布局缓存、A-04 派生行统计）与 D-1 保留名单
+    // （自选 + 焦点页 + 邻居 + 量化窗口）注册进 MemoryBudget；离开组合时撤掉，避免悬空 provider。
+    DisposableEffect(state) {
+        com.ceres.ui.perf.UiMemoryHolders.install(state)
+        onDispose { com.ceres.ui.perf.UiMemoryHolders.uninstall() }
+    }
     // 池子日常维护（过期 / 收盘结转 / 次日复核）：以前这三件事分别"零调用"或"只在启动且当时已收盘
     // 才跑一次"，结果过期标记永不出现、复核从没发生、当晚没开 App 就整天不结转（1.9.34 修）。
     //

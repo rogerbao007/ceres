@@ -446,6 +446,7 @@ private fun KLineFullBlock(
 
     KLineChart(
         bars = bars,
+        identityKey = "full:$secid:${tab.klt}",
         overlay = overlay,
         sub = sub,
         upColor = pal.up,
@@ -497,7 +498,8 @@ private fun IntradayFullBlock(
     previewCrosshairIndex: Int?,
 ) {
     val pal = Pal.current
-    val seed = remember(secid, days) { state.repo.cachedTrends(secid, days) }
+    // A-13a：首帧种子只取纯内存层（不读盘）；冷盘首帧为空时由下方取数补齐
+    val seed = remember(secid, days) { state.repo.cachedTrendsMemory(secid, days) }
     var retry by remember(secid, days) { mutableStateOf(0) }
     val rawState = rememberLiveDataState("trends:$secid:$days:r$retry", seed, market = com.ceres.ui.component.clockMarketOfSecid(secid)) {
         state.repo.trendsLive(secid, days)
@@ -533,6 +535,7 @@ private fun IntradayFullBlock(
     }
     IntradayChart(
         points = points,
+        identityKey = "full:$secid:$days:${clockMarket.name}",
         prevClose = prevClose,
         upColor = pal.up,
         downColor = pal.down,

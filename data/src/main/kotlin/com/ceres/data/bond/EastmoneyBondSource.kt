@@ -1,4 +1,5 @@
 package com.ceres.data.bond
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Bar
 import com.ceres.data.Json
@@ -322,12 +323,12 @@ internal object EastmoneyBondSource : BondSource {
                 out.add(
                     Bar(
                         date = p[0],
-                        open = p[1].toDoubleOrNull() ?: continue,
-                        close = p[2].toDoubleOrNull() ?: continue,
-                        high = p[3].toDoubleOrNull() ?: continue,
-                        low = p[4].toDoubleOrNull() ?: continue,
-                        volume = p[5].toDoubleOrNull() ?: 0.0,
-                        amount = p[6].toDoubleOrNull() ?: 0.0,
+                        open = FastDouble.parse(p[1]) ?: continue,
+                        close = FastDouble.parse(p[2]) ?: continue,
+                        high = FastDouble.parse(p[3]) ?: continue,
+                        low = FastDouble.parse(p[4]) ?: continue,
+                        volume = FastDouble.parse(p[5]) ?: 0.0,
+                        amount = FastDouble.parse(p[6]) ?: 0.0,
                         volumeUnit = com.ceres.data.VolumeUnit.HANDS, // B11：A 股/转债/期货这条腿本来就是手
                     )
                 )

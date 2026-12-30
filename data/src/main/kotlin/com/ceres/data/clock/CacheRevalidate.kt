@@ -2,7 +2,6 @@ package com.ceres.data.clock
 
 import com.ceres.data.clock.MarketClock.ClockMarket
 import com.ceres.data.clock.MarketClock.ClockNow
-import com.ceres.data.clock.MarketClock.Session
 
 
 object CacheRevalidate {
@@ -10,6 +9,10 @@ object CacheRevalidate {
 
     fun isMarketLive(now: ClockNow): Boolean =
         MarketClock.isLiveQuote(MarketClock.phase(now, ClockMarket.CN))
+
+    /** 指定市场的「正在动」判定（epoch ms 入口；[market] 决定时段表与时区）。 */
+    fun isMarketLive(nowMs: Long, market: ClockMarket = ClockMarket.CN): Boolean =
+        MarketClock.isLiveQuote(MarketClock.phase(MarketClock.at(nowMs, market), market))
 
     /**
      * 最近一次"已经过去的收盘时刻"（epoch ms，A 股 15:00）。
@@ -22,12 +25,8 @@ object CacheRevalidate {
      * 用 [MarketClock.prevTradeDay] 而不是"减 1 天"：跨周末/长假时减一天会落到休市日，
      * 那个时刻从来没有收盘，判据会把"周五收盘后的数据"误判成过期。
      */
-    fun lastCloseBefore(nowMs: Long): Long {
-        val c = MarketClock.at(nowMs)
-        val closing = c.minutes >= MarketClock.CLOSE
-        val day = if (c.isTradeDay && closing) c.date else MarketClock.prevTradeDay(c.date)
-        return startOfDayMs(day) + MarketClock.CLOSE * 60_000L
-    }
+    fun lastCloseBefore(nowMs: Long, market: ClockMarket = ClockMarket.CN): Long =
+        MarketClock.lastCloseBefore(nowMs, market)
 
     /**
      * 要不要在后台再验证一次。
@@ -43,6 +42,4 @@ object CacheRevalidate {
         return storedAtMs < lastCloseBefore(nowMs)
     }
 
-    /** `yyyy-MM-dd` 当天 00:00（市场时区）的毫秒：[MarketClock.at] 的分钟数 0 就是它。 */
-    private fun startOfDayMs(date: String): Long = MarketClock.at(date, 0).epochMillis
 }

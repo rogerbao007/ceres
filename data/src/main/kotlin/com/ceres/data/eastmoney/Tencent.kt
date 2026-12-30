@@ -1,4 +1,5 @@
 package com.ceres.data.eastmoney
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Bar
 import com.ceres.data.BookLevel
@@ -125,9 +126,9 @@ internal object Tencent {
                 continue
             }
             val secid = known
-            val price = f[3].toDoubleOrNull() ?: 0.0
-            val prev = f[4].toDoubleOrNull() ?: 0.0
-            val amountRaw = f.getOrNull(37)?.toDoubleOrNull() ?: 0.0
+            val price = FastDouble.parse(f[3]) ?: 0.0
+            val prev = FastDouble.parse(f[4]) ?: 0.0
+            val amountRaw = FastDouble.parse(f.getOrNull(37)) ?: 0.0
             // 成交额单位按市场不同（2026-11-22 三源核对）：
             //   A股/ETF/转债/北交所 → field37 是**万元**（600519 实测 979631 万元 = 97.96 亿）
             //   港股/美股           → field37 已经是**元**（hk00700 实测 14,089,992,865.68 ≈ 140.9 亿 HKD，
@@ -139,8 +140,8 @@ internal object Tencent {
                 isHkUs -> amountRaw
                 else -> amountRaw * 10000.0
             }
-            val vol = if (isHkUs) (f.getOrNull(6)?.toDoubleOrNull() ?: 0.0)
-            else tencentVolumeHands(varName, f.getOrNull(6)?.toDoubleOrNull() ?: 0.0)
+            val vol = if (isHkUs) (FastDouble.parse(f.getOrNull(6)) ?: 0.0)
+            else tencentVolumeHands(varName, FastDouble.parse(f.getOrNull(6)) ?: 0.0)
             out.add(
                 Quote(
                     secid = secid,
@@ -149,9 +150,9 @@ internal object Tencent {
                     name = f[1].filterNot { it.isWhitespace() },
                     price = price,
                     prevClose = prev,
-                    open = f.getOrNull(5)?.toDoubleOrNull() ?: price,
-                    high = f.getOrNull(33)?.toDoubleOrNull() ?: price,
-                    low = f.getOrNull(34)?.toDoubleOrNull() ?: price,
+                    open = FastDouble.parse(f.getOrNull(5)) ?: price,
+                    high = FastDouble.parse(f.getOrNull(33)) ?: price,
+                    low = FastDouble.parse(f.getOrNull(34)) ?: price,
                     // 腾讯的成交量单位按板块不同：科创板（688/689）给的是「股」，
                     // 其余 A 股 / ETF / 转债 / 北交所给的是「手」。实测 688981：
 
@@ -159,12 +160,12 @@ internal object Tencent {
                     // 与 A 股的「手」不同——这是 [Quote.volume] 唯一的口径例外，UI 显示量时不要统一按手换算。
                     volume = vol,
                     amount = amount,                       // 万元 -> 元
-                    turnover = f.getOrNull(38)?.toDoubleOrNull() ?: 0.0,
-                    pe = f.getOrNull(39)?.toDoubleOrNull() ?: 0.0,
-                    pb = f.getOrNull(46)?.toDoubleOrNull() ?: 0.0,
-                    marketCap = (f.getOrNull(45)?.toDoubleOrNull() ?: 0.0) * 1e8, // 亿 -> 元
-                    floatCap = (f.getOrNull(44)?.toDoubleOrNull() ?: 0.0) * 1e8,
-                    amplitude = f.getOrNull(43)?.toDoubleOrNull() ?: 0.0,
+                    turnover = FastDouble.parse(f.getOrNull(38)) ?: 0.0,
+                    pe = FastDouble.parse(f.getOrNull(39)) ?: 0.0,
+                    pb = FastDouble.parse(f.getOrNull(46)) ?: 0.0,
+                    marketCap = (FastDouble.parse(f.getOrNull(45)) ?: 0.0) * 1e8, // 亿 -> 元
+                    floatCap = (FastDouble.parse(f.getOrNull(44)) ?: 0.0) * 1e8,
+                    amplitude = FastDouble.parse(f.getOrNull(43)) ?: 0.0,
                     // **内外盘**（2026-12-08 空值普查抓出的第三个"解析了但没接"）：
                     // 腾讯行第 **7/8** 段就是外盘(主动买)/内盘(主动卖)，量纲随第 6 段（成交量）同一套规则：
                     //   · 科创板 688/689 给的是「股」→ 同样要 /100 换成手；
@@ -177,12 +178,12 @@ internal object Tencent {
                     // 所以 8831 必然是内盘；两者之和 15409 ≈ f6 成交量 15414（差 5 手是集合竞价未归类）。
                     // 这里写反过一次（把 f7 当内盘），靠"跌势里内盘必须更大"这条自证抓回来。
                     outsideVolume = when {
-                        !isHkUs -> tencentVolumeHands(varName, f.getOrNull(7)?.toDoubleOrNull() ?: 0.0)
-                        else -> f.getOrNull(7)?.toDoubleOrNull() ?: 0.0
+                        !isHkUs -> tencentVolumeHands(varName, FastDouble.parse(f.getOrNull(7)) ?: 0.0)
+                        else -> FastDouble.parse(f.getOrNull(7)) ?: 0.0
                     },
                     insideVolume = when {
-                        !isHkUs -> tencentVolumeHands(varName, f.getOrNull(8)?.toDoubleOrNull() ?: 0.0)
-                        else -> f.getOrNull(8)?.toDoubleOrNull() ?: 0.0
+                        !isHkUs -> tencentVolumeHands(varName, FastDouble.parse(f.getOrNull(8)) ?: 0.0)
+                        else -> FastDouble.parse(f.getOrNull(8)) ?: 0.0
                     },
                     // 腾讯对"没有涨跌停的标的"（转债、部分 ETF、A 股指数）给 **-1**，不是 0。
                     // 直接把 -1 透传出去，UI 会显示"跌停价 -1"或按 -1 画线；归一到 0 表示"不判"。
@@ -192,8 +193,8 @@ internal object Tencent {
 
                     // 以前照 A 股字段位读，把 52 周高当跌停价 → 100.SPX 现价"低于跌停"、UI 画错涨跌停线。
                     // 港美一律 0（不判涨跌停）。
-                    limitUp = if (isHkUs) 0.0 else (f.getOrNull(47)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
-                    limitDown = if (isHkUs) 0.0 else (f.getOrNull(48)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0),
+                    limitUp = if (isHkUs) 0.0 else (FastDouble.parse(f.getOrNull(47)) ?: 0.0).coerceAtLeast(0.0),
+                    limitDown = if (isHkUs) 0.0 else (FastDouble.parse(f.getOrNull(48)) ?: 0.0).coerceAtLeast(0.0),
                     // 停牌口径：价格缺失，或**盘中一点都没成交**（量额同时为 0）。
                     // 加时段判断是因为盘前所有票的量额都是 0 —— 那时把它们全标成停牌是另一种说谎。
                     suspended = com.ceres.data.Tradeless.ofSessionAware(price, prev, vol, amount),
@@ -211,13 +212,13 @@ internal object Tencent {
                     // 界面于是把"52 周高 0"当已知印出来）。A 股仍用 67/68。
                     weekHigh52 = when {
                         isIndexSecid(secid) -> 0.0
-                        isOverseasSecid(secid) -> (f.getOrNull(48)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
-                        else -> (f.getOrNull(67)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+                        isOverseasSecid(secid) -> (FastDouble.parse(f.getOrNull(48)) ?: 0.0).coerceAtLeast(0.0)
+                        else -> (FastDouble.parse(f.getOrNull(67)) ?: 0.0).coerceAtLeast(0.0)
                     },
                     weekLow52 = when {
                         isIndexSecid(secid) -> 0.0
-                        isOverseasSecid(secid) -> (f.getOrNull(49)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
-                        else -> (f.getOrNull(68)?.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+                        isOverseasSecid(secid) -> (FastDouble.parse(f.getOrNull(49)) ?: 0.0).coerceAtLeast(0.0)
+                        else -> (FastDouble.parse(f.getOrNull(68)) ?: 0.0).coerceAtLeast(0.0)
                     },
                     quoteAt = quoteAtOf(f.getOrNull(30)),
                 )
@@ -262,10 +263,10 @@ internal object Tencent {
             val bids = ArrayList<BookLevel>()
             val asks = ArrayList<BookLevel>()
             for (i in 0 until 5) {
-                val bp = f.getOrNull(9 + i * 2)?.toDoubleOrNull() ?: 0.0
-                val bv = f.getOrNull(10 + i * 2)?.toDoubleOrNull() ?: 0.0
-                val ap = f.getOrNull(19 + i * 2)?.toDoubleOrNull() ?: 0.0
-                val av = f.getOrNull(20 + i * 2)?.toDoubleOrNull() ?: 0.0
+                val bp = FastDouble.parse(f.getOrNull(9 + i * 2)) ?: 0.0
+                val bv = FastDouble.parse(f.getOrNull(10 + i * 2)) ?: 0.0
+                val ap = FastDouble.parse(f.getOrNull(19 + i * 2)) ?: 0.0
+                val av = FastDouble.parse(f.getOrNull(20 + i * 2)) ?: 0.0
                 if (bp > 0.0) bids.add(BookLevel(bp, bv))
                 if (ap > 0.0) asks.add(BookLevel(ap, av))
             }
@@ -286,9 +287,9 @@ internal object Tencent {
             if (p.size < 4) continue
             val hm = p[0]
             if (hm.length < 4 || hm > "1500") continue
-            val price = p[1].toDoubleOrNull() ?: continue
-            val cumVol = p[2].toDoubleOrNull() ?: 0.0
-            val cumAmount = p[3].toDoubleOrNull() ?: 0.0
+            val price = FastDouble.parse(p[1]) ?: continue
+            val cumVol = FastDouble.parse(p[2]) ?: 0.0
+            val cumAmount = FastDouble.parse(p[3]) ?: 0.0
             val vol = if (cumVol - prevVol > 0) cumVol - prevVol else 0.0
             prevVol = cumVol
             val avg = if (cumVol > 0) cumAmount / (cumVol * 100.0) else price
@@ -308,10 +309,10 @@ internal object Tencent {
             if (p.size < 4) continue
             val hm = p[0]
             if (hm.length < 4) continue
-            val price = p[1].toDoubleOrNull() ?: continue
+            val price = FastDouble.parse(p[1]) ?: continue
             if (price <= 0.0) continue
-            val cumVol = p[2].toDoubleOrNull() ?: 0.0
-            val cumAmount = p[3].toDoubleOrNull() ?: 0.0
+            val cumVol = FastDouble.parse(p[2]) ?: 0.0
+            val cumAmount = FastDouble.parse(p[3]) ?: 0.0
             val vol = if (cumVol - prevVol > 0) cumVol - prevVol else 0.0
             prevVol = cumVol
             val avg = if (cumVol > 0 && cumAmount > 0) cumAmount / cumVol else price
@@ -338,9 +339,9 @@ internal object Tencent {
             if (p.size < 3) continue
             val hm = p[0]
             if (hm.length < 4) continue
-            val price = p[1].toDoubleOrNull() ?: continue
+            val price = FastDouble.parse(p[1]) ?: continue
             if (price <= 0.0) continue
-            val cumVol = p[2].toDoubleOrNull() ?: 0.0
+            val cumVol = FastDouble.parse(p[2]) ?: 0.0
             val vol = if (cumVol - prevVol > 0) cumVol - prevVol else 0.0
             prevVol = cumVol
             out.add(
@@ -377,10 +378,10 @@ internal object Tencent {
                 if (p.size < 4) continue
                 val hm = p[0]
                 if (hm.length < 4 || hm > "1500") continue
-                val price = p[1].toDoubleOrNull() ?: continue
+                val price = FastDouble.parse(p[1]) ?: continue
                 if (price <= 0.0) continue
-                val cumVol = p[2].toDoubleOrNull() ?: 0.0
-                val cumAmount = p[3].toDoubleOrNull() ?: 0.0
+                val cumVol = FastDouble.parse(p[2]) ?: 0.0
+                val cumAmount = FastDouble.parse(p[3]) ?: 0.0
                 val vol = if (cumVol - prevVol > 0) cumVol - prevVol else 0.0
                 prevVol = cumVol
                 val avg = if (cumVol > 0) cumAmount / (cumVol * 100.0) else price
@@ -414,11 +415,11 @@ internal object Tencent {
                 if (p.size < 6) return@mapNotNull null
                 Bar(
                     date = p[0],
-                    open = p[1].toDoubleOrNull() ?: 0.0,
-                    close = p[2].toDoubleOrNull() ?: 0.0,
-                    high = p[3].toDoubleOrNull() ?: 0.0,
-                    low = p[4].toDoubleOrNull() ?: 0.0,
-                    volume = p[5].toDoubleOrNull() ?: 0.0,
+                    open = FastDouble.parse(p[1]) ?: 0.0,
+                    close = FastDouble.parse(p[2]) ?: 0.0,
+                    high = FastDouble.parse(p[3]) ?: 0.0,
+                    low = FastDouble.parse(p[4]) ?: 0.0,
+                    volume = FastDouble.parse(p[5]) ?: 0.0,
                     amount = 0.0,
                     volumeUnit = com.ceres.data.VolumeUnit.HANDS, // B11：A 股/转债/期货这条腿本来就是手
                 )
@@ -435,11 +436,11 @@ internal object Tencent {
             if (p.size < 6) return@mapNotNull null
             Bar(
                 date = p[0],
-                open = p[1].toDoubleOrNull() ?: 0.0,
-                close = p[2].toDoubleOrNull() ?: 0.0,
-                high = p[3].toDoubleOrNull() ?: 0.0,
-                low = p[4].toDoubleOrNull() ?: 0.0,
-                volume = p[5].toDoubleOrNull() ?: 0.0,
+                open = FastDouble.parse(p[1]) ?: 0.0,
+                close = FastDouble.parse(p[2]) ?: 0.0,
+                high = FastDouble.parse(p[3]) ?: 0.0,
+                low = FastDouble.parse(p[4]) ?: 0.0,
+                volume = FastDouble.parse(p[5]) ?: 0.0,
                 amount = 0.0,
                 volumeUnit = com.ceres.data.VolumeUnit.HANDS, // B11：A 股/转债/期货这条腿本来就是手
             )

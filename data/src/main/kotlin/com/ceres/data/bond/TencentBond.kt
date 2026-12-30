@@ -1,4 +1,5 @@
 package com.ceres.data.bond
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.Bar
 import com.ceres.data.BookLevel
@@ -41,11 +42,11 @@ internal object TencentBond {
         val asks = ArrayList<BookLevel>(5)
         // 买盘从 9 开始每 2 个一组；缺档时价格为 0，跳过
         for (i in 0 until 5) {
-            val p = f[9 + i * 2].toDoubleOrNull() ?: 0.0
-            val v = f[10 + i * 2].toDoubleOrNull() ?: 0.0
+            val p = FastDouble.parse(f[9 + i * 2]) ?: 0.0
+            val v = FastDouble.parse(f[10 + i * 2]) ?: 0.0
             if (p > 0) bids.add(BookLevel(p, v))
-            val ap = f[19 + i * 2].toDoubleOrNull() ?: 0.0
-            val av = f[20 + i * 2].toDoubleOrNull() ?: 0.0
+            val ap = FastDouble.parse(f[19 + i * 2]) ?: 0.0
+            val av = FastDouble.parse(f[20 + i * 2]) ?: 0.0
             if (ap > 0) asks.add(BookLevel(ap, av))
         }
         if (bids.isEmpty() && asks.isEmpty()) return null
@@ -72,11 +73,11 @@ internal object TencentBond {
             out.add(
                 Bar(
                     date = p[0],
-                    open = p[1].toDoubleOrNull() ?: continue,
-                    close = p[2].toDoubleOrNull() ?: continue,
-                    high = p[3].toDoubleOrNull() ?: continue,
-                    low = p[4].toDoubleOrNull() ?: continue,
-                    volume = p[5].toDoubleOrNull() ?: 0.0,
+                    open = FastDouble.parse(p[1]) ?: continue,
+                    close = FastDouble.parse(p[2]) ?: continue,
+                    high = FastDouble.parse(p[3]) ?: continue,
+                    low = FastDouble.parse(p[4]) ?: continue,
+                    volume = FastDouble.parse(p[5]) ?: 0.0,
                     amount = 0.0,
                     volumeUnit = com.ceres.data.VolumeUnit.HANDS, // B11：A 股/转债/期货这条腿本来就是手
                 )

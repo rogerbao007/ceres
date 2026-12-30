@@ -1,4 +1,5 @@
 package com.ceres.data.baidu
+import com.ceres.data.units.FastDouble
 
 import com.ceres.data.BookLevel
 import com.ceres.data.Json
@@ -93,7 +94,7 @@ object BaiduQuote {
     internal fun parseQuote(secid: String, json: JsonValue): Quote? {
         val result = json["Result"] as? JsonValue.Obj ?: return null
         val cur = result["cur"] as? JsonValue.Obj ?: return null
-        val price = cur.str("price", "").toDoubleOrNull() ?: return null
+        val price = FastDouble.parse(cur.str("price", "")) ?: return null
         if (price <= 0) return null
         val pankou = (result["pankouinfos"] as? JsonValue.Obj)
             ?.let { it["list"] as? JsonValue.Arr }
@@ -128,8 +129,8 @@ object BaiduQuote {
     }
 
     private fun level(node: JsonValue, priceKey: String, volKey: String): BookLevel? {
-        val p = node.str(priceKey, "").toDoubleOrNull() ?: return null
-        val v = node.str(volKey, "").toDoubleOrNull() ?: return null
+        val p = FastDouble.parse(node.str(priceKey, "")) ?: return null
+        val v = FastDouble.parse(node.str(volKey, "")) ?: return null
         if (p <= 0) return null
         return BookLevel(price = p, volume = v)
     }
@@ -145,7 +146,7 @@ object BaiduQuote {
         val s = raw.trim().replace(",", "")
         if (s.isEmpty()) return 0.0
         val digits = s.takeWhile { it.isDigit() || it == '.' || it == '-' }
-        val base = digits.toDoubleOrNull() ?: return 0.0
+        val base = FastDouble.parse(digits) ?: return 0.0
         return when {
             s.contains("万亿") -> base * 1e12
             s.contains("亿") -> base * 1e8
