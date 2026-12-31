@@ -30,7 +30,7 @@ jobs:
     steps:
       - name: Checkout
         # actions/checkout v4.4.0
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -76,14 +76,14 @@ jobs:
 
       - name: Set up JDK 17
         # actions/setup-java v5.7.0
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Gradle 8.9
         # gradle/actions/setup-gradle v3.5.0
-        uses: gradle/actions/setup-gradle@d9c87d481d55275bb5441eef3fe0e46805f9ef70
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
         with:
           gradle-version: '8.9'
           cache-read-only: false
