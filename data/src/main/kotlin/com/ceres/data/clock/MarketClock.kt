@@ -381,6 +381,14 @@ object MarketClock {
 
     fun profile(market: ClockMarket = ClockMarket.CN): MarketProfile = MarketProfile.of(market)
 
+    /**
+     * 某日期在某市场的**有效交易时段**（半日市已截到早收分钟）—— [profileOn] 的公开版。
+     * 分时闸门（TrendsSessionGate）与探针用它，不再各自读 `MarketProfile.of(...).sessions`
+     * （那会漏掉半日市截断）。
+     */
+    fun sessionsOn(date: String, market: ClockMarket = ClockMarket.CN): List<IntRange> =
+        profileOn(date, market).sessions
+
     /** 按指定市场的时区取"现在几点"（不看设备默认时区）。 */
     fun now(market: ClockMarket): ClockNow = at(System.currentTimeMillis(), market)
 

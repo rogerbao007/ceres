@@ -341,12 +341,15 @@ internal object Em {
             val stamp = p[0].trim()                 // "2026-11-20 09:30"
             var time = if (stamp.length >= 16) stamp.substring(11, 16) else stamp
             if (days > 1 && stamp.length >= 10) time = stamp.substring(5, 10) + " " + time  // 5日: 11-20 09:30
+            // 2026-12-31 Fix C：东财 trends2 的 stamp 自带日期 → 读进 day（原来 d==1 丢日期，闸门无从判日）
+            val day = if (stamp.length >= 10 && stamp[4] == '-' && stamp[7] == '-') stamp.substring(0, 10) else ""
             out.add(
                 TrendPoint(
                     time = time,
                     price = FastDouble.parse(p[2]) ?: 0.0,   // close/最新价
                     avg = FastDouble.parse(p[7]) ?: 0.0,     // 均价线
-                    volume = FastDouble.parse(p[5]) ?: 0.0   // 手
+                    volume = FastDouble.parse(p[5]) ?: 0.0,  // 手
+                    day = day,
                 )
             )
         }
@@ -926,13 +929,8 @@ internal object Em {
      */
     fun looksLikeIndex(secid: String): Boolean {
         val market = secid.substringBefore('.')
-        val code = secid.substringAfter('.')
-        return when (market) {
-            "100", "90" -> true                                     // 东财/同花顺自己的全球指数命名空间
-            "1" -> code.startsWith("0000") || code == "000688" || code == "000016" || code == "000300"
-            "0" -> code.startsWith("3990") || code == "399001" || code == "399006"
-            else -> false
-        }
+        // 指数判据统一走 Units.isIndexSecid（2026-12-31）；"90" 是东财/同花顺板块命名空间，保留
+        return market == "90" || com.ceres.data.units.Units.isIndexSecid(secid)
     }
 }
 

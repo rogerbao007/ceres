@@ -1431,7 +1431,7 @@ class TdxRepository(
             if (r.code.length != 6) continue
             if (r.code.startsWith("39")) continue
             if (r.code.startsWith("5") || r.code.startsWith("15") || r.code.startsWith("16")) continue
-            if (head == "1" && r.code == "000001") continue
+            if (com.ceres.data.units.Units.isCnIndex("$head.${r.code}")) continue
             if (r.price <= 0.0) continue
             if (f.minPct != null && r.pct < f.minPct) continue
             if (f.maxPct != null && r.pct > f.maxPct) continue
@@ -2317,7 +2317,7 @@ class TdxRepository(
             if (q.code.length != 6) continue
             if (q.code.startsWith("39")) continue                        // 深证成指/创业板指
             if (q.code.startsWith("5") || q.code.startsWith("15") || q.code.startsWith("16")) continue // ETF/LOF
-            if (head == "1" && q.code == "000001") continue              // 上证指数
+            if (com.ceres.data.units.Units.isCnIndex(q.secid)) continue   // 全部 A 股指数（原只排 1.000001）
             if (f.minPct != null && q.pct < f.minPct) continue
             if (f.maxPct != null && q.pct > f.maxPct) continue
             if (f.minTurnover != null && q.turnover < f.minTurnover) continue

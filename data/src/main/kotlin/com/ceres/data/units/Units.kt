@@ -306,9 +306,52 @@ object Units {
     /** 转债 secid 判定：沪 11x/113、深 12x/123/127/128 段。用于决定"手/张"口径。 */
     fun isConvertibleBond(secid: String): Boolean {
         val code = secid.substringAfter('.')
+        // 带市场号时只认沪深 A 股口径（0/1/2）：港美/期货的 12xxxx 不是转债。
+        // 不带市场号的裸 6 位 code 保持旧判（新浪兜底腿按裸 code 调）。
+        if (secid.contains('.')) {
+            val head = secid.substringBefore('.')
+            if (head != "0" && head != "1" && head != "2") return false
+            // 北交所转债：810/821 段（2026-12-31 补）
+            if (head == "2") return code.startsWith("810") || code.startsWith("821")
+        }
         return (code.startsWith("110") || code.startsWith("111") || code.startsWith("113") ||
             code.startsWith("118") || code.startsWith("123") || code.startsWith("127") ||
             code.startsWith("128"))
+    }
+
+    /** 港美指数 symbol 白名单（东财市场号 116 / 105-107）。只有这些才算「指数」 */
+    private val HK_INDEX_CODES = setOf("HSI", "HSCEI", "HSTECH", "HSTECH50")
+    private val US_INDEX_CODES = setOf("DJI", "DJIA", "IXIC", "NDX", "INX", "SPX", "SPX500")
+
+    /**
+     * A 股指数 secid：沪 `1.000*`（000001/000300/000688…）、沪 `880/881/999`（通达信指数段）、
+     * 深 `0.399*`、北交所 `2.899*`。**必须带市场号看**：`1.000001` 是上证指数，`0.000001` 是平安银行。
+     */
+    fun isCnIndex(secid: String): Boolean {
+        val head = secid.substringBefore('.')
+        val code = secid.substringAfter('.', secid)
+        if (code.isEmpty()) return false
+        return when (head) {
+            "1" -> code.startsWith("000") || code.startsWith("880") || code.startsWith("881") || code.startsWith("999")
+            "0" -> code.startsWith("399")
+            "2" -> code.startsWith("899")
+            else -> false
+        }
+    }
+
+    /**
+     * 是不是指数（跨市场，用于「指数没有涨跌停/没有 52 周高低/量按手」这类判断）：
+     * A 股指数 [isCnIndex] + 东财全球指数 `100.*` + 港美指数 symbol 白名单。
+     * 注意：只有 [isCnIndex] 才做「成交额反推手数」（港美指数给的是股，不能 ÷100）。
+     */
+    fun isIndexSecid(secid: String): Boolean {
+        if (isCnIndex(secid)) return true
+        val head = secid.substringBefore('.')
+        val code = secid.substringAfter('.', secid).uppercase()
+        if (head == "100") return true
+        if (head == "116") return code in HK_INDEX_CODES
+        if (head == "105" || head == "106" || head == "107") return code in US_INDEX_CODES
+        return false
     }
 
     /**
@@ -376,10 +419,9 @@ object Units {
                 out.copy(volume = bondSheetsToLots(q.volume))
             }
         }
-        val isIndex = q.secid.substringBefore('.') == "100" ||
-            q.code.let { it.startsWith("0000") || it.startsWith("3990") } || q.secid.startsWith("90.")
-        if (isIndex) {
-            out = out.copy(volume = indexVolumeHands(q.amount, q.price, q.volume))
+        // 指数成交额反推手数：只对 A 股指数做（港美指数给的是股，不能 ÷100；见 isCnIndex 注释）。
+        if (isCnIndex(q.secid)) {
+            out = out.copy(volume = indexVolumeHands(q.amount, q.price, q.volume), volumeUnit = com.ceres.data.VolumeUnit.HANDS)
         }
         if (source == "tdx" && out.pe > 0.0) {
             // 静态 PE 不能冒充 TTM：置 0，让上层用 http 腿补，而不是让两个口径混排
@@ -451,6 +493,8 @@ object Units {
             // 1130xx 是转债不是期货（期货走 113. 市场号，已在上面拦掉）
             return SecurityKind.BOND
         }
+        // 北交所转债：810/821 段（市场号 2）
+        if (marketNo == 2 && (bare.startsWith("810") || bare.startsWith("821"))) return SecurityKind.BOND
         // 场内基金：沪 50/51/52/56/58、深 15/16/18
         if (bare.startsWith("15") || bare.startsWith("16") || bare.startsWith("18")) return SecurityKind.ETF
         if (bare.startsWith("50") || bare.startsWith("51") || bare.startsWith("52") ||
@@ -461,8 +505,9 @@ object Units {
         // 指数：深 399xxx；沪 000001/000016/000300/000688/000905/000852/000985 等（000xxx 既可能是指数也可能是个股，
         // 只有这组白名单在沪市）。市场号 100 是"外盘指数"，也归指数。
         if (marketNo == 100) return SecurityKind.INDEX
-        if (bare.startsWith("399")) return SecurityKind.INDEX
-        if (marketNo == 1 && bare in CN_INDEX_CODES) return SecurityKind.INDEX
+        // A 股指数统一走 isCnIndex（2026-12-31）：补齐 1.000300/1.000688、880/881/999、0.399 加 head 守卫。
+        // 港美指数仍归 GLOBAL（本波不改 UI 行为；是否归 INDEX 留 P2 决策）。
+        if (isCnIndex(secid)) return SecurityKind.INDEX
         return SecurityKind.STOCK
     }
 

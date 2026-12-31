@@ -10,4 +10,4 @@ package com.ceres.data.eastmoney
  * 2026-12-09 从 `EastmoneyEndpoints.kt` 拆出；可见性 private → internal（`Tencent.kt` 里 52 周高低要用它判指数）。
  */
 internal fun isIndexSecid(secid: String): Boolean =
-    com.ceres.data.Markets.kindOf(secid) == com.ceres.data.SecurityKind.INDEX
+    com.ceres.data.units.Units.isIndexSecid(secid)

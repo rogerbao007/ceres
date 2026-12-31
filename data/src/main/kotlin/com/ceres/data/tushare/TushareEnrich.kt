@@ -18,8 +18,9 @@ object TushareEnrich {
 
     /** 是不是我们**不**该补字段的标的（指数/转债/ETF）：这些的 PE/市值语义不同，补了反而错。 */
     private fun isOddInstrument(secid: String, code: String): Boolean {
-        if (code.startsWith("000") || code.startsWith("399")) return true     // 指数
-        if (code.startsWith("11") || code.startsWith("12")) return true      // 转债
+        // 指数/转债判据统一走 Units（2026-12-31）：原来看裸 code 前缀会把深市 0.000xxx 个股误判成指数
+        if (com.ceres.data.units.Units.isCnIndex(secid)) return true
+        if (com.ceres.data.units.Units.isConvertibleBond(secid)) return true
         return false
     }
 

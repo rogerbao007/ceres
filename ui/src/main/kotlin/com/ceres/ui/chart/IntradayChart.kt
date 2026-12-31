@@ -279,9 +279,14 @@ fun IntradayChart(
         val maxStart = (total - visibleState.intValue).coerceAtLeast(0)
         mutableIntStateOf((maxStart * panFraction.coerceIn(0f, 1f)).roundToInt().coerceIn(0, maxStart))
     }
-    val visible = visibleState.intValue
+
+    // visibleState，数据涨到 42 点后仍按 36 点窗口等分铺满整幅 → 10:06 的分时画满 09:30–15:00）。
+    val userZoomedState = remember(identityKey, market, days) { mutableStateOf(visiblePoints != null) }
+    val visible = if (userZoomedState.value) {
+        visibleState.intValue.coerceIn(minVisible, total.coerceAtLeast(1))
+    } else total
     val maxStart = (total - visible).coerceAtLeast(0)
-    val start = startState.intValue.coerceIn(0, maxStart)
+    val start = if (userZoomedState.value) startState.intValue.coerceIn(0, maxStart) else 0
     // 十字光标「每跨过一个点」震动用：绘图区的左边界/宽度与上一次命中下标
     var iLastCrossIdx by remember(identityKey, market, days) { mutableIntStateOf(Int.MIN_VALUE) }
     var iPlotW by remember(identityKey, market, days) { mutableFloatStateOf(0f) }
@@ -319,14 +324,16 @@ fun IntradayChart(
         iLastCrossIdx = Int.MIN_VALUE
         pc[0] = 0f
     }
-    // 数据缩短 / 窗口参数变化：visibleState、startState、iLastCrossIdx 统一钳回合法区间
+    // 数据缩短 / 窗口参数变化：visibleState、startState、userZoomed 统一按纯函数钳回合法区间
+    // （未缩放 → 跟随全量；缩放过但 visible>=tot → 复位全量并清 userZoomed；否则钳区间）
     LaunchedEffect(identityKey, market, days, total) {
         val tot = totalNow.value.coerceAtLeast(1)
-        val minVis = minVisibleNow.value.coerceIn(1, tot)
-        val vis = visibleState.intValue.coerceIn(minVis, tot)
-        if (visibleState.intValue != vis) visibleState.intValue = vis
-        val maxS = (tot - vis).coerceAtLeast(0)
-        if (startState.intValue !in 0..maxS) startState.intValue = startState.intValue.coerceIn(0, maxS)
+        val (nv, ns, nz) = intradayWindowOnData(
+            tot, visibleState.intValue, startState.intValue, userZoomedState.value, minVisibleNow.value,
+        )
+        if (visibleState.intValue != nv) visibleState.intValue = nv
+        if (startState.intValue != ns) startState.intValue = ns
+        if (userZoomedState.value != nz) userZoomedState.value = nz
         iLastCrossIdx = Int.MIN_VALUE
     }
 
@@ -342,9 +349,11 @@ fun IntradayChart(
         chartGestures(
             onPan = { dx ->
                 val tot = totalNow.value
-                val vis = visibleState.intValue.coerceIn(minVisibleNow.value, tot.coerceAtLeast(1)).coerceAtLeast(2)
+                val vis = if (userZoomedState.value) {
+                    visibleState.intValue.coerceIn(minVisibleNow.value, tot.coerceAtLeast(1)).coerceAtLeast(2)
+                } else tot
                 val maxSt = (tot - vis).coerceAtLeast(0)
-                val cur = startState.intValue.coerceIn(0, maxSt)
+                val cur = if (userZoomedState.value) startState.intValue.coerceIn(0, maxSt) else 0
                 val canvasW = canvasScope.size.width.toFloat()
                 val plotW = (canvasW - (axisWidthLeft + axisWidthRight) * px).coerceAtLeast(1f)
                 val slot = plotW / (vis - 1)
@@ -354,21 +363,30 @@ fun IntradayChart(
                 if (steps != 0) {
                     pc[0] -= steps
                     val next = (cur - steps).coerceIn(0, maxSt)
-                    if (next != cur) startState.intValue = next
+                    if (next != cur) {
+                        startState.intValue = next
+                        userZoomedState.value = true
+                    }
                 }
             },
             onZoom = { factor ->
                 if (factor != 1f && factor.isFinite() && factor > 0f) {
                     val tot = totalNow.value.coerceAtLeast(1)
-                    val vis = visibleState.intValue.coerceIn(1, tot)
+                    val vis = if (userZoomedState.value) visibleState.intValue.coerceIn(1, tot) else tot
                     val next = (vis / factor).roundToInt().coerceIn(minVisibleNow.value.coerceIn(1, tot), tot)
-                    if (next != vis) {
+                    if (next >= tot) {
+                        // 缩回全量：清 userZoomed 并复位（否则下一次数据变多仍按旧窗口画 → bug 复发）
+                        visibleState.intValue = tot
+                        startState.intValue = 0
+                        userZoomedState.value = false
+                    } else if (next != vis) {
                         // 左端锚定：分时缩放通常是想看某一段的细节，不跳位置
                         val oldMax = (tot - vis).coerceAtLeast(0)
                         val ratio = if (oldMax > 0) startState.intValue.coerceIn(0, oldMax).toFloat() / oldMax else 0f
                         visibleState.intValue = next
                         val newMax = (tot - next).coerceAtLeast(0)
                         startState.intValue = (ratio * newMax).roundToInt().coerceIn(0, newMax)
+                        userZoomedState.value = true
                     }
                 }
             },
@@ -376,14 +394,17 @@ fun IntradayChart(
                 val tot = totalNow.value.coerceAtLeast(1)
                 visibleState.intValue = tot
                 startState.intValue = 0
+                userZoomedState.value = false
             },
             onCrosshair = { pos ->
                 // 每跨过一个分时点给一次 TICK（index 判，不按像素判）。可见窗口从 state 现读：
                 // 旧写法捕获组合期普通 Int（visible/start），pointerInput 不重启时会永远停在旧窗口。
                 val tot = totalNow.value.coerceAtLeast(1)
-                val vis = visibleState.intValue.coerceIn(minVisibleNow.value.coerceIn(1, tot), tot)
+                val vis = if (userZoomedState.value) {
+                    visibleState.intValue.coerceIn(minVisibleNow.value.coerceIn(1, tot), tot)
+                } else tot
                 val maxS = (tot - vis).coerceAtLeast(0)
-                val st = startState.intValue.coerceIn(0, maxS)
+                val st = if (userZoomedState.value) startState.intValue.coerceIn(0, maxS) else 0
                 val canvasW = canvasScope.size.width.toFloat()
                 val plotLeft = axisWidthLeft * px
                 val plotW = (canvasW - (axisWidthLeft + axisWidthRight) * px).coerceAtLeast(1f)
@@ -522,6 +543,16 @@ fun IntradayChart(
             // 印一整天的刻度会让人以为「10:12 的图铺满了 09:30→15:00」（lead 2026-11-26 报的就是这个）。
             if (!hasAnyTime(pts)) emptyList() else
             if (xTicks.size > 6) xTicks.filterIndexed { i, _ -> i % (xTicks.size / 5).coerceAtLeast(1) == 0 }.take(5) else xTicks
+        } else if (effDays <= 1) {
+            // 单日窗口模式（2026-12-31）：刻度由窗口内真实点位的时刻生成，**不再把整日 xTicks 按序号
+            // 贴到窗口上**（36 点窗口曾贴出 09:30…15:00 一整日，看起来像"整日曲线"）。
+            val cnt = if (n >= 5) 5 else if (n >= 3) 3 else 2
+            (0 until cnt).mapNotNull { k ->
+                val f = if (cnt == 1) 0f else k.toFloat() / (cnt - 1)
+                val idx = (start + (n - 1) * f).roundToInt().coerceIn(start, start + n - 1)
+                val label = windowLabel(points.getOrNull(idx)?.time.orEmpty())
+                if (label.isEmpty()) null else f to label
+            }.distinctBy { it.second }
         } else {
             val maxIdx = (total - 1).toFloat().coerceAtLeast(1f)
             val mapped = xTicks.mapNotNull { (f, label) ->
@@ -883,6 +914,23 @@ private fun tickLabelNear(ticks: List<Pair<Float, String>>, f: Float): String {
 }
 
 /** 缩放窗口内的轴标签：带日期的补上 MM-dd，只有时刻的取 HH:mm；解析不出就返回空串。 */
+/**
+ * 窗口状态机（纯函数，供 `IntradayWindowGrowProbe` 钉住）：
+ * - 未缩放（`userZoomed=false`）→ 跟随全量 `(newTotal, 0, false)`；
+ * - 缩放过但 `visible >= newTotal` → 复位全量并清 `userZoomed`（否则数据变多后仍按旧窗口画）；
+ * - 否则保持窗口，visible 钳到 `[minVisible, newTotal]`、start 钳到 `[0, newTotal-visible]`。
+ */
+internal fun intradayWindowOnData(
+    newTotal: Int, visible: Int, start: Int, userZoomed: Boolean, minVisible: Int,
+): Triple<Int, Int, Boolean> {
+    val tot = newTotal.coerceAtLeast(1)
+    if (!userZoomed || visible >= tot) return Triple(tot, 0, false)
+    val minV = minVisible.coerceIn(1, tot)
+    val vis = visible.coerceIn(minV, tot)
+    if (vis >= tot) return Triple(tot, 0, false)
+    return Triple(vis, start.coerceIn(0, (tot - vis).coerceAtLeast(0)), true)
+}
+
 private fun windowLabel(raw: String): String {
     val s = raw.trim()
     if (s.isEmpty()) return ""

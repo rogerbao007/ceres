@@ -119,8 +119,7 @@ object Markets {
         code.isEmpty() -> SecurityKind.OTHER
         // 指数：沪 000xxx（`1.000001` 上证指数）、深 399xxx（`0.399001`）。
         // 必须连市场号一起看：`1.000001` 是指数，`0.000001` 是平安银行 —— 同名不同市场。
-        code.startsWith("399") -> SecurityKind.INDEX
-        head == "1" && code.startsWith("000") -> SecurityKind.INDEX
+        com.ceres.data.units.Units.isCnIndex("$head.$code") -> SecurityKind.INDEX
         // 转债：沪 110/111/113/118、深 12x（123/127/128）
         code.startsWith("110") || code.startsWith("111") || code.startsWith("113") ||
             code.startsWith("118") || code.startsWith("123") || code.startsWith("127") ||

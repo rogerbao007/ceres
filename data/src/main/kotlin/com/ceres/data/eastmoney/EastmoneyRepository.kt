@@ -980,6 +980,26 @@ class EastmoneyRepository(
     private fun trendsUncached(secid: String, d: Int): Result<List<TrendPoint>> {
         val notes = ArrayList<String>()
 
+        // 2026-12-31：A 股分时闸门（只 days==1；港美不接闸，记 P2）。
+        // 过闸 → 首点 day 空则补「该场交易日」（缓存入库有日期身份）；不过闸 → 记 notes 继续下一腿。
+        fun gate(points: List<TrendPoint>): List<TrendPoint>? {
+            if (d != 1) return points
+            val head = secid.substringBefore('.')
+            if (head != "0" && head != "1") return points
+            val why = com.ceres.data.local.TrendsCompleteness.checkTrends(
+                points, com.ceres.data.clock.MarketClock.ClockMarket.CN, 1,
+            )
+            if (why != null) {
+                notes.add("gate: $why")
+                return null
+            }
+            if (points.first().day.isBlank()) {
+                val day = com.ceres.data.clock.MarketClock.sessionTradingDay(com.ceres.data.clock.MarketClock.ClockMarket.CN)
+                return points.mapIndexed { i, p -> if (i == 0) p.copy(day = day) else p }
+            }
+            return points
+        }
+
         val em = emGet(Em.QUOTE_HOSTS, Em.trendsPath(secid, d))
         if (em != null) {
             val points = Em.trendsToPoints(Json.tryParse(em.second), d)
@@ -990,8 +1010,11 @@ class EastmoneyRepository(
             // 更糟的是它被写进了 `CacheKind.TRENDS`，热路径上一直吐同一份。
             // 判据：多日档里出现的日期数必须 >= 2，否则当这条腿没拿到（继续往下走腾讯）。
             val daysSeen = if (d > 1) points.map { it.time.take(5) }.distinct().size else 1
-            if (multiDayAccept(d, points)) return Result.Ok(points)
-            if (points.isNotEmpty()) {
+            if (multiDayAccept(d, points)) {
+                if (d != 1) return Result.Ok(points)
+                val gated = gate(points)
+                if (gated != null) return Result.Ok(gated)
+            } else if (points.isNotEmpty()) {
                 notes.add("eastmoney trends2 只给了 $daysSeen 天（ndays=$d）")
                 // 单日结果在**多日档**里是残缺品：不写缓存，直接丢，别让它盖住腾讯的 5 天，
                 // 也别让下一次同一个请求命中这份"看起来成功"的错值。
@@ -1018,14 +1041,18 @@ class EastmoneyRepository(
                         isHk -> Tencent.parseHkMinute(root, code)
                         else -> Tencent.parseMinute(root, code)
                     }
-                    if (points.isNotEmpty()) return Result.Ok(points)
-                    notes.add(
-                        when {
-                            isUs -> "tencent usMinute empty"
-                            isHk -> "tencent hk minute empty"
-                            else -> "tencent minute empty"
-                        },
-                    )
+                    if (points.isNotEmpty()) {
+                        val gated = gate(points)
+                        if (gated != null) return Result.Ok(gated)
+                    } else {
+                        notes.add(
+                            when {
+                                isUs -> "tencent usMinute empty"
+                                isHk -> "tencent hk minute empty"
+                                else -> "tencent minute empty"
+                            },
+                        )
+                    }
                 } else {
                     notes.add(noteOf("tencent minute"))
                 }
@@ -1033,8 +1060,12 @@ class EastmoneyRepository(
             val thsCode = Ths.code(secid)
             if (thsCode != null) {
                 val points = Ths.parseMinute(Em.httpGet(Ths.timeUrl(thsCode), Ths.REFERER))
-                if (points.isNotEmpty()) return Result.Ok(points)
-                notes.add("10jqka time empty")
+                if (points.isNotEmpty()) {
+                    val gated = gate(points)
+                    if (gated != null) return Result.Ok(gated)
+                } else {
+                    notes.add("10jqka time empty")
+                }
             }
         } else {
 

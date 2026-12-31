@@ -1,5 +1,6 @@
 package com.ceres.data.local
 
+import com.ceres.data.TrendPoint
 import com.ceres.data.clock.MarketClock
 
 
@@ -81,5 +82,111 @@ object TrendsCompleteness {
         // 今天还没开盘：不存在"今天的末点"这个概念，时刻比较失去意义。
         if (nowMinutes < firstOpen) return null
         return nowMinutes
+    }
+
+    // ── 网络腿闸门（2026-12-31）：与上面的盘上判据同一个入口/同一套常量 ──────────────────
+    // 背景：TDX 分时不带日期、同花顺主腿不填 day、东财 trends2 的 d==1 丢日期、腾讯 parseMinute 不读 date，
+    // 且 run() 没传 validate、Cache.store 按 keyDate 入库 → 昨日 240 点会被当今日分时显示。
+    // 本闸门是 [isComplete] 的"网络腿入口"版：只看 末点/点数/日期 三条不变量，不依赖源是否给 day。
+    //  - 点数闸只数**时段内**的点（THS 保留 09:15–09:25 集合竞价点，不能算进槽数）；
+    //  - 末点不许晚于当前 +FUTURE_TOLERANCE_MIN；落后 >STALE_TOLERANCE_MIN 判拒（停牌 ≤2 点例外）；
+    //  - 有 day 的首点必须等于该场交易日（盘前/竞价按上一交易日；竞价数据 day=today 例外放行）；
+    //  - 多日（days>1）不处理；空表不处理（空由调用方 emptyIsFailure 管）。
+
+    /** 落后宽容度（分钟）：盘中 10:11 的源如果只画到 09:50 就是旧场次。 */
+    const val STALE_TOLERANCE_MIN: Int = 15
+
+    /**
+     * 纯函数：返回 null = 通过，否则拒因。
+     *
+     * @param sessions    当日有效时段（半开区间：`570..689` 表示 09:30..11:29，收盘分钟是 `last+1`）
+     * @param nowMinutes  有效「当前」分钟（收盘后传收盘分钟；盘前/非交易日传 null 不查末点）
+     * @param expectedDay 该场交易日（`MarketClock.sessionTradingKey`：盘前=上一交易日）
+     * @param today       市场当地今天（竞价例外用）
+     * @param phase       当前市场阶段
+     */
+    fun violation(
+        points: List<TrendPoint>,
+        sessions: List<IntRange>,
+        nowMinutes: Int?,
+        expectedDay: String?,
+        today: String,
+        phase: MarketClock.MarketPhase,
+        days: Int,
+    ): String? {
+        if (days != 1) return null
+        if (points.isEmpty() || sessions.isEmpty()) return null
+        val mins = points.map { minuteOfDay(it.time.substringAfterLast(' ')) }
+        if (mins.any { it < 0 }) return "时刻不可解析"
+
+        val inSessionCount = mins.count { m -> sessions.any { m in it.first..(it.last + 1) } }
+        val lastMin = mins.max()
+        val firstMin = mins.min()
+
+        val firstDay = points.firstOrNull { it.day.isNotBlank() }?.day
+        if (firstDay != null && expectedDay != null && firstDay != expectedDay) {
+            val auctionOk = (phase == MarketClock.MarketPhase.PRE_OPEN ||
+                phase == MarketClock.MarketPhase.CALL_AUCTION ||
+                phase == MarketClock.MarketPhase.AUCTION_GAP) &&
+                firstDay == today && lastMin <= sessions.first().first
+            if (!auctionOk) return "日期不符（$firstDay ≠ $expectedDay）"
+        }
+
+        if (nowMinutes != null) {
+            if (lastMin > nowMinutes + FUTURE_TOLERANCE_MIN) {
+                return "末点 ${hhmm(lastMin)} 晚于当前 ${hhmm(nowMinutes)}"
+            }
+            val slots = elapsedSlots(sessions, nowMinutes)
+            if (inSessionCount > slots + 2) return "点数超槽（$inSessionCount > $slots+2）"
+            val expectedLast = minOf(nowMinutes, lastTouchedSessionEnd(sessions, nowMinutes))
+            if (expectedLast - lastMin > STALE_TOLERANCE_MIN && inSessionCount > 2) {
+                return "末点落后 ${expectedLast - lastMin} 分（${hhmm(lastMin)} < ${hhmm(expectedLast)}）"
+            }
+        } else if (phase == MarketClock.MarketPhase.PRE_OPEN && firstDay == today && lastMin > firstMin) {
+            // 盘前：数据若自称今天，只允许 ≤ 开盘分钟的竞价点（上一交易日整段应有 day=上一交易日）
+            if (firstMin >= sessions.first().first || lastMin > sessions.first().first) return "盘前数据越过开盘"
+        }
+        return null
+    }
+
+    /** data 层包装：用市场时钟取 sessions / phase / expectedDay（A 股分时走 CN）。 */
+    fun checkTrends(
+        points: List<TrendPoint>,
+        market: MarketClock.ClockMarket = MarketClock.ClockMarket.CN,
+        days: Int = 1,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String? {
+        if (days != 1) return null
+        if (points.isEmpty()) return null
+        val c = MarketClock.at(nowMs, market)
+        val ph = MarketClock.phase(c, market)
+        val sessions = MarketClock.sessionsOn(c.date, market)
+        val expectedDay = MarketClock.sessionTradingKey(c, market)
+        val nowMin: Int? = when (ph) {
+            MarketClock.MarketPhase.PRE_OPEN, MarketClock.MarketPhase.NON_TRADE_DAY -> null
+            MarketClock.MarketPhase.CLOSED, MarketClock.MarketPhase.AFTER_HOURS -> sessions.last().last + 1
+            else -> c.minutes
+        }
+        return violation(points, sessions, nowMin, expectedDay, c.date, ph, days)
+    }
+
+    private fun hhmm(min: Int): String = "%02d:%02d".format(min / 60, min % 60)
+
+    /** 已走到的槽数：各时段从 start 到 min(now, end) 的分钟数之和（含端点）。 */
+    private fun elapsedSlots(sessions: List<IntRange>, nowMinutes: Int): Int {
+        var n = 0
+        for (r in sessions) {
+            val end = r.last + 1
+            if (nowMinutes < r.first) continue
+            n += (minOf(nowMinutes, end) - r.first + 1)
+        }
+        return n
+    }
+
+    /** 当前已走到的最后一个时段结束分钟（午休 → 11:30；盘前 → -1）。 */
+    private fun lastTouchedSessionEnd(sessions: List<IntRange>, nowMinutes: Int): Int {
+        var best = -1
+        for (r in sessions) if (nowMinutes >= r.first) best = r.last + 1
+        return best
     }
 }

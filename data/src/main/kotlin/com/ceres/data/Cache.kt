@@ -1495,7 +1495,7 @@ object CacheCodecs {
      */
     fun quoteDiskSafe(q: Quote): Boolean {
         if (q.name.isBlank() || q.price <= 0.0) return false
-        val looksIndex = q.secid.startsWith("100.") || q.secid.startsWith("1.000") || q.secid.startsWith("0.399")
+        val looksIndex = com.ceres.data.units.Units.isIndexSecid(q.secid)
         if (looksIndex) return true
         val hasAnyDetail = q.turnover > 0.0 || q.pe != 0.0 || q.pb != 0.0 || q.limitUp > 0.0 || q.limitDown > 0.0
         return hasAnyDetail

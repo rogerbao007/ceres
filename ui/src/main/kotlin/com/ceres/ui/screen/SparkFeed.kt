@@ -270,6 +270,17 @@ suspend fun sparkSeriesDetail(
     if (t is Result.Ok && t.value.size > 3 && t.value.map { it.price }.distinct().size >= 3) {
         return sparkSeriesFromTrends(secid, t.value)
     }
+    // 盘中（含集合竞价/午休）分时拿不到 → 留占位虚线，不许降到 K 线等分铺满冒充"今日走势"：
+
+    // 而同票点进详情页（走 trendsLive）一切正常。与分时页同口径：没有分时就空着。
+    if (runCatching {
+            com.ceres.data.clock.MarketClock.isTradingWindow(
+                com.ceres.data.clock.MarketClock.now(com.ceres.ui.component.clockMarketOfSecid(secid))
+            )
+        }.getOrDefault(false)
+    ) {
+        return SparkSeries(null)
+    }
     // 60 分钟线**故意不判陈旧**，与下面日线口径不同，原因有两条：
     //   ① 它回答的是"当天/最近几个交易日怎么走的"，停牌两周的股票它的末根本来就在两周前，
     //      按 30 天判会误杀成"无数据"；

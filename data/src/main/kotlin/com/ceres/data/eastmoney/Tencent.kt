@@ -94,6 +94,12 @@ internal object Tencent {
      * 34 low, 37 amount(万元), 38 turnover %, 39 PE(TTM), 43 amplitude, 44 floatCap(亿), 45 totalCap(亿),
      * 46 PB, 47 limitUp, 48 limitDown.
      */
+
+    private fun ymdDash(raw: String?): String {
+        val d = raw?.filter { it.isDigit() }.orEmpty()
+        return if (d.length >= 8) d.substring(0, 4) + "-" + d.substring(4, 6) + "-" + d.substring(6, 8) else ""
+    }
+
     // 腾讯量纲换算：科创板（sh688 与 sh689 开头的代码）的 f6 是「股」，其余是「手」。
     // 判据取 varName（v_sh688981）而不是 6 位数字，因为 689 也是科创板。
     internal fun tencentVolumeHands(varName: String, raw: Double): Double {
@@ -159,6 +165,8 @@ internal object Tencent {
                     // 港股/美股腾讯直接给「股」（hk00700 f6=41,094,469 股，AAPL f6=80,692,545 股），
                     // 与 A 股的「手」不同——这是 [Quote.volume] 唯一的口径例外，UI 显示量时不要统一按手换算。
                     volume = vol,
+                    // 量纲由数据层声明（B11 口径）：港美腾讯直接给「股」，A 股/ETF/转债给「手」。
+                    volumeUnit = if (isHkUs) com.ceres.data.VolumeUnit.SHARES else com.ceres.data.VolumeUnit.HANDS,
                     amount = amount,                       // 万元 -> 元
                     turnover = FastDouble.parse(f.getOrNull(38)) ?: 0.0,
                     pe = FastDouble.parse(f.getOrNull(39)) ?: 0.0,
@@ -279,6 +287,8 @@ internal object Tencent {
 
     fun parseMinute(root: JsonValue?, code: String): List<TrendPoint> {
         val rows = root?.path("data", code, "data", "data")?.asArray() ?: return emptyList()
+
+        val day = ymdDash(root?.path("data", code, "data", "date")?.asStringOrNull())
         val out = ArrayList<TrendPoint>(rows.size)
         var prevVol = 0.0
         for (r in rows) {
@@ -293,7 +303,7 @@ internal object Tencent {
             val vol = if (cumVol - prevVol > 0) cumVol - prevVol else 0.0
             prevVol = cumVol
             val avg = if (cumVol > 0) cumAmount / (cumVol * 100.0) else price
-            out.add(TrendPoint(time = hm.substring(0, 2) + ":" + hm.substring(2, 4), price = price, avg = avg, volume = vol))
+            out.add(TrendPoint(time = hm.substring(0, 2) + ":" + hm.substring(2, 4), price = price, avg = avg, volume = vol, day = day))
         }
         return out
     }
@@ -301,6 +311,7 @@ internal object Tencent {
 
     fun parseHkMinute(root: JsonValue?, code: String): List<TrendPoint> {
         val rows = root?.path("data", code, "data", "data")?.asArray() ?: return emptyList()
+        val day = ymdDash(root?.path("data", code, "data", "date")?.asStringOrNull())
         val out = ArrayList<TrendPoint>(rows.size)
         var prevVol = 0.0
         for (r in rows) {
@@ -322,6 +333,7 @@ internal object Tencent {
                     price = price,
                     avg = if (avg > 0) avg else price,
                     volume = vol,
+                    day = day,
                 ),
             )
         }
@@ -331,6 +343,7 @@ internal object Tencent {
 
     fun parseUsMinute(root: JsonValue?, code: String): List<TrendPoint> {
         val rows = root?.path("data", code, "data", "data")?.asArray() ?: return emptyList()
+        val day = ymdDash(root?.path("data", code, "data", "date")?.asStringOrNull())
         val out = ArrayList<TrendPoint>(rows.size)
         var prevVol = 0.0
         for (r in rows) {
@@ -350,6 +363,7 @@ internal object Tencent {
                     price = price,
                     avg = price,
                     volume = vol,
+                    day = day,
                 ),
             )
         }
@@ -391,6 +405,7 @@ internal object Tencent {
                         price = price,
                         avg = if (avg > 0) avg else price,
                         volume = vol,
+                        day = ymdDash(date),
                     )
                 )
             }

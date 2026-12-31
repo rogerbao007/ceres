@@ -2105,6 +2105,9 @@ class HybridRepository(
                 httpLeg { http.trendsLive(secid, days).chronological(days) },
             ),
             backupKey = "trends:" + secid,
+            validate = if (days == 1) {
+                { pts -> com.ceres.data.local.TrendsCompleteness.checkTrends(pts, com.ceres.data.clock.MarketClock.ClockMarket.CN, 1) }
+            } else null,
         )
         if (r is Result.Ok && r.value.isNotEmpty()) {
             val pts = r.value
@@ -2140,6 +2143,9 @@ class HybridRepository(
             ),
             // T2 顶替窗口按 (数据集, 标的)：分时第二腿（同花顺）每只票 5 分钟最多顶一次
             backupKey = "trends:" + secid,
+            validate = if (days == 1) {
+                { pts -> com.ceres.data.local.TrendsCompleteness.checkTrends(pts, com.ceres.data.clock.MarketClock.ClockMarket.CN, 1) }
+            } else null,
         )
         // 通达信腿返回的数据**不经过 RepoCache**（它是二进制协议直出），所以必须在这里补灌一次，
         // 否则 `cachedTrends` 永远是 0 行 —— 这正是"每次冷启都要重新拉分时"的根因。
@@ -2169,6 +2175,8 @@ class HybridRepository(
     private fun trendsLocal(secid: String, days: Int): List<TrendPoint>? {
         val local = http.localStore?.cachedTrends(secid, days) ?: return null
         if (local.isEmpty()) return null
+        // 2026-12-31：网络腿闸门同口径兜底（盘上旧值可能是「上一交易日整段冒充今日」）
+        if (com.ceres.data.local.TrendsCompleteness.checkTrends(local, com.ceres.data.clock.MarketClock.ClockMarket.CN, days) != null) return null
         val session = runCatching {
             com.ceres.data.clock.MarketClock.sessionState().session
         }.getOrNull()
@@ -3073,6 +3081,19 @@ class HybridRepository(
         (trends(secid, 1) as? Result.Ok)?.value?.takeIf { it.isNotEmpty() }?.let {
             return Result.Ok(MiniSeries(it, stale = false, at = today, source = "trends"))
         }
+        // ①b 与分时页同一条路再取一次（`trendsLive` 绕过缓存/失败冷却直问源）；
+
+        (trendsLive(secid, 1) as? Result.Ok)?.value?.takeIf { it.isNotEmpty() }?.let {
+            return Result.Ok(MiniSeries(it, stale = false, at = today, source = "trends"))
+        }
+        if (runCatching {
+                com.ceres.data.clock.MarketClock.isTradingWindow(
+                    com.ceres.data.clock.MarketClock.now(com.ceres.data.clock.MarketClock.ClockMarket.CN)
+                )
+            }.getOrDefault(false)
+        ) {
+            return Result.Err("盘中分时取不到：$secid（不拿 K 线冒充今日走势）")
+        }
         // ② 60 分钟 K（当日/近几日，形状接近分时）
         (bars(secid, 60, 60) as? Result.Ok)?.value?.takeIf { it.isNotEmpty() }?.let { bs ->
             return Result.Ok(barsToSeries(bs, "bars60", today))
@@ -3514,6 +3535,9 @@ class HybridRepository(
                 httpLeg { http.forceTrends(secid, days).chronological(days) },
             ),
             backupKey = "trends:" + secid,
+            validate = if (days == 1) {
+                { pts -> com.ceres.data.local.TrendsCompleteness.checkTrends(pts, com.ceres.data.clock.MarketClock.ClockMarket.CN, 1) }
+            } else null,
         )
         if (r is Result.Ok && r.value.isNotEmpty()) {
             val pts = r.value

@@ -2398,6 +2398,20 @@ class GlobalRepository(
         (trends(id, 1) as? Result.Ok)?.value?.takeIf { it.isNotEmpty() }?.let {
             return Result.Ok(com.ceres.data.MiniSeries(it, stale = false, at = today, source = "trends"))
         }
+        // ①b 与分时页同一条路再取一次：`trendsLive` 绕过缓存/骨架/失败冷却直问源。
+
+        // 降到日K 等分铺满（看起来像走完一天），而点进详情页（走 trendsLive）一切正常。
+        (trendsLive(id, 1) as? Result.Ok)?.value?.takeIf { it.isNotEmpty() }?.let {
+            return Result.Ok(com.ceres.data.MiniSeries(it, stale = false, at = today, source = "trends"))
+        }
+        // 盘中分时拿不到就如实说没有（Sparkline 画占位虚线，与分时页同口径）：
+        // 不许拿日K 等分铺满去冒充"今天的走势"。
+        if (runCatching {
+                com.ceres.data.clock.MarketClock.isTradingWindow(com.ceres.data.clock.MarketClock.now(clockMarketOf()))
+            }.getOrDefault(false)
+        ) {
+            return Result.Err("盘中分时取不到：$id（不拿日K 冒充今日走势）")
+        }
         // ② 日 K（港美日 K 一次回全历史，取尾部即可）
         (bars(id, 101, 60) as? Result.Ok)?.value?.takeIf { it.isNotEmpty() }?.let { bs ->
             return Result.Ok(barsToMini(bs, "barsDay", today))

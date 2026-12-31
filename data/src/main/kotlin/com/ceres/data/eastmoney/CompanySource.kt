@@ -270,9 +270,9 @@ internal object CompanySource {
         return Out(Info(d.dps, d.year, d.known, p.profile), MEM_TTL_MS, note)
     }
 
-    /** 沪市 000xxx 与深市 399xxx 在本项目的 secid 约定里都是指数（个股不会是 1.000001）。 */
+    /** 指数判据统一走 Units.isCnIndex（2026-12-31；原实现漏了 880/881/999/899）。 */
     private fun isIndexSecid(market: String, code: String) =
-        (market == "1" && code.startsWith("000")) || (market == "0" && code.startsWith("399"))
+        com.ceres.data.units.Units.isCnIndex("$market.$code")
 
     private fun isBeijing(code: String) =
         code.startsWith("43") || code.startsWith("83") || code.startsWith("87") ||
